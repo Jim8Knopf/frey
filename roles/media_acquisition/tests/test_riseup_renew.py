@@ -115,31 +115,70 @@ class GatewaySelection(unittest.TestCase):
         self.assertIsNone(profile)
         self.write.assert_not_called()
 
+    @staticmethod
+    def remote_lines(profile):
+        return [line for line in profile.splitlines() if line.startswith('remote ')]
+
+    @classmethod
+    def gateways(cls, profile):
+        """The gateway addresses in profile order, once each."""
+        addresses = [line.split()[1] for line in cls.remote_lines(profile)]
+        return list(dict.fromkeys(addresses))
+
     def test_every_live_gateway_is_written_nearest_first(self):
         profile = self.select(['203.0.113.9'], ['198.51.100.1', '198.51.100.2', '198.51.100.3'],
                               {'198.51.100.1': 0.4, '198.51.100.2': 0.1, '198.51.100.3': 0.2})
-        remotes = [line.split()[1] for line in profile.splitlines() if line.startswith('remote ')]
         # Several remotes are what let OpenVPN ride out a dead gateway on its
         # own, with no timer run and nobody in the van to notice.
-        self.assertEqual(remotes, ['198.51.100.2', '198.51.100.3', '198.51.100.1'])
+        self.assertEqual(self.gateways(profile), ['198.51.100.2', '198.51.100.3', '198.51.100.1'])
 
     def test_dead_gateways_are_never_written(self):
         profile = self.select(['203.0.113.9'], ['198.51.100.1', '198.51.100.2'],
                               {'198.51.100.2': 0.1})
-        remotes = [line.split()[1] for line in profile.splitlines() if line.startswith('remote ')]
-        self.assertEqual(remotes, ['198.51.100.2'])
+        self.assertEqual(self.gateways(profile), ['198.51.100.2'])
 
     def test_the_remote_list_is_capped(self):
         advertised = ['198.51.100.%d' % n for n in range(1, 16)]
         profile = self.select(['203.0.113.9'], advertised, {a: 0.1 for a in advertised})
-        remotes = [line for line in profile.splitlines() if line.startswith('remote ')]
-        self.assertEqual(len(remotes), self.module.REMOTES_MAX)
+        # The cap is on gateways; each one contributes a remote per port.
+        self.assertEqual(len(self.gateways(profile)), self.module.REMOTES_MAX)
+        self.assertEqual(len(self.remote_lines(profile)),
+                         self.module.REMOTES_MAX * len(self.module.REMOTE_PORTS))
 
     def test_a_blocked_port_keeps_the_advertised_gateways(self):
         """Every probe failing means the venue blocks 80, not that Riseup is gone."""
         profile = self.select(['203.0.113.9'], ['198.51.100.1', '198.51.100.2'], {})
-        remotes = [line.split()[1] for line in profile.splitlines() if line.startswith('remote ')]
-        self.assertEqual(remotes, ['198.51.100.1', '198.51.100.2'])
+        self.assertEqual(self.gateways(profile), ['198.51.100.1', '198.51.100.2'])
+
+    def test_each_gateway_is_offered_on_every_port(self):
+        """A venue that mangles one port must not take the tunnel down.
+
+        Measured 2026-11-29: a transparent HTTP proxy accepted TCP/80 to every
+        gateway and then never completed OpenVPN's TLS negotiation, and a
+        profile of port-80-only remotes had nothing else to try.
+        """
+        profile = self.select(['203.0.113.9'], ['198.51.100.1'], {'198.51.100.1': 0.1})
+        self.assertEqual(self.remote_lines(profile),
+                         ['remote 198.51.100.1 %d' % port for port in self.module.REMOTE_PORTS])
+        # 80 first: it is the port that survives a captive portal.
+        self.assertEqual(self.module.REMOTE_PORTS[0], 80)
+        self.assertGreater(len(self.module.REMOTE_PORTS), 1)
+
+    def test_ports_are_grouped_by_gateway_not_by_port(self):
+        """Grouping by port would retry the broken transport on every gateway
+        first, at a 60s TLS timeout apiece, before reaching a working one."""
+        profile = self.select(['203.0.113.9'], ['198.51.100.1', '198.51.100.2'],
+                              {'198.51.100.1': 0.1, '198.51.100.2': 0.2})
+        addresses = [line.split()[1] for line in self.remote_lines(profile)]
+        # Every remote for the nearest gateway precedes any for the next one.
+        self.assertEqual(addresses, ['198.51.100.1'] * len(self.module.REMOTE_PORTS)
+                         + ['198.51.100.2'] * len(self.module.REMOTE_PORTS))
+
+    def test_a_gateway_is_probed_once_not_once_per_port(self):
+        pathlib.Path(self.module.PROFILE).write_text(
+            ''.join('remote 198.51.100.1 %d\n' % port for port in self.module.REMOTE_PORTS)
+            + 'remote 198.51.100.2 80\n')
+        self.assertEqual(self.module.current_remotes(), ['198.51.100.1', '198.51.100.2'])
 
     def test_the_gateway_name_is_not_pinned_to_one_host(self):
         profile = self.select(['203.0.113.9'], ['198.51.100.1'], {'198.51.100.1': 0.1})
@@ -160,7 +199,7 @@ class GatewaySelection(unittest.TestCase):
             'client\nproto tcp-client\nremote 198.51.100.1 80\nremote 198.51.100.2 80\nnobind\n')
         self.assertEqual(self.module.current_remotes(), ['198.51.100.1', '198.51.100.2'])
 
-    def test_only_gateways_offering_openvpn_over_tcp_80_are_candidates(self):
+    def test_only_gateways_offering_openvpn_over_tcp_are_candidates(self):
         service = {'gateways': [
             {'ip_address': '198.51.100.1', 'host': 'vpn01-par.riseup.net',
              'capabilities': {'transport': [{'type': 'openvpn', 'protocols': ['tcp', 'udp'], 'ports': ['53', '80', '1194']}]}},
@@ -168,9 +207,16 @@ class GatewaySelection(unittest.TestCase):
              'capabilities': {'transport': [{'type': 'openvpn', 'protocols': ['udp'], 'ports': ['1194']}]}},
             {'ip_address': '198.51.100.3', 'host': 'vpn03-par.riseup.net',
              'capabilities': {'transport': [{'type': 'obfs4', 'protocols': ['tcp'], 'ports': ['80']}]}},
+            # Offers TCP on an alternate port but not on 80. Usable now that
+            # the profile carries every port, and skipped before this.
+            {'ip_address': '198.51.100.4', 'host': 'vpn04-par.riseup.net',
+             'capabilities': {'transport': [{'type': 'openvpn', 'protocols': ['tcp'], 'ports': ['1194']}]}},
+            # TCP, but on no port the profile would ever dial.
+            {'ip_address': '198.51.100.5', 'host': 'vpn05-par.riseup.net',
+             'capabilities': {'transport': [{'type': 'openvpn', 'protocols': ['tcp'], 'ports': ['8443']}]}},
         ]}
         with patch.object(self.module, 'fetch', return_value=__import__('json').dumps(service).encode()):
-            self.assertEqual(self.module.candidates(), ['198.51.100.1'])
+            self.assertEqual(self.module.candidates(), ['198.51.100.1', '198.51.100.4'])
 
 
 class ComingBackOnline(unittest.TestCase):

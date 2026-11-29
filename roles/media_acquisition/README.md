@@ -471,6 +471,28 @@ that, and both matter:
 `connect-timeout` is 15s rather than OpenVPN's 120s default, so a silent
 gateway costs seconds instead of stalling the tunnel for minutes.
 
+**Each gateway is written on three ports, not one.** Riseup serves OpenVPN over
+TCP on 80, 1194 and 53 on every gateway, and the profile lists all three per
+gateway — grouped by gateway, so an alternate transport is reached after one
+failure rather than after every gateway has failed on the same port.
+
+One port was not enough, and the failure mode is nastier than a blocked port.
+Measured 2026-11-29 on a tourist-venue uplink: TCP/80 **connected** to every
+gateway and then went silent, because the venue transparently proxies port 80 —
+it answers the handshake itself and waits for an HTTP request, so OpenVPN's TLS
+key negotiation timed out after 60s, forever, on all eight remotes. The uplink
+was fine throughout (`generate_204` answered 204). Gluetun stayed unhealthy,
+Traefik dropped the routers whose labels live on it, and Prowlarr banned all
+seven indexers for 24 hours.
+
+Note what that does to the probe: a transparent proxy **answers**, so the
+helper measured every gateway as healthy and ranked them nearest-first while
+not one of them could carry a tunnel. **A reachable port is not a usable
+transport** — the same shape as "cert validity is not a liveness check". That
+is why the fix is alternate ports in the profile rather than a cleverer probe,
+and why `frey-riseup-renew` reporting `unchanged` does not mean the tunnel
+works.
+
 ### Coming back after a long time with no uplink
 
 Two things go stale off-grid, and **neither can repair itself without

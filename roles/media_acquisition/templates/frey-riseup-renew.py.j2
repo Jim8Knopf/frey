@@ -21,9 +21,32 @@ CA_URL = 'https://black.riseup.net/ca.crt'
 PENDING = PROFILE + '.restart-pending'
 STACK = '{{ media_acquisition.stack_dir }}/docker-compose.yml'
 CLIENTS = [{% for name in ['qbittorrent', 'prowlarr', 'slskd', 'jackett', 'byparr'] %}{% if media_acquisition.services[name].enabled %}'{{ name }}',{% endif %}{% endfor %}]
-# Riseup publishes OpenVPN over TCP/80 on every gateway, which is the transport
-# that survives a restrictive uplink.
-REMOTE_PORT = 80
+# Riseup publishes OpenVPN over TCP on 80, 1194 and 53 on every one of its
+# sixteen gateways, and the profile carries all three per gateway rather than
+# only 80.
+#
+# One port is not enough, and the failure is worse than a blocked port.
+# Measured 2026-11-29 on a tourist-venue uplink: TCP/80 to every gateway
+# CONNECTED and then went silent, because the venue transparently proxies port
+# 80 -- it accepts the connection itself and waits for an HTTP request, so
+# OpenVPN's TLS key negotiation timed out after 60s, forever, on all eight
+# remotes. The uplink was fine throughout (generate_204 answered 204), and
+# because every remote was port 80 there was no other transport to fall back
+# to. Gluetun stayed unhealthy, Traefik dropped the routers whose labels live
+# on it, and Prowlarr banned all seven indexers for 24 hours.
+#
+# Note this also defeats the probe below: a transparent proxy ANSWERS the
+# TCP handshake, so latency() reports every gateway healthy and nearest-first
+# while not one of them can complete a tunnel. A reachable port is not a
+# usable transport, which is why the fix is alternate ports in the profile
+# rather than a cleverer probe.
+#
+# Ordered by how likely a venue is to pass them untouched. 80 stays first: it
+# is the one that survives a captive portal that blocks everything else.
+REMOTE_PORTS = (80, 1194, 53)
+# The port probed when ranking gateways by latency, and the one whose
+# reachability stands in for "this gateway is still there".
+REMOTE_PORT = REMOTE_PORTS[0]
 # How many gateways to write into the profile. OpenVPN walks the list in order,
 # so this is the number of independent failures the tunnel rides out with no
 # help from this script -- which matters because the script only runs daily and
@@ -121,10 +144,17 @@ def existing_material():
 
 
 def current_remotes():
+    """The gateway addresses in the profile, once each.
+
+    Each gateway now appears on one line per port in REMOTE_PORTS, and the
+    callers want gateways to probe, not lines -- without the de-duplication
+    reachable() would open three connections to every gateway.
+    """
     try:
-        return re.findall(r'^remote\s+(\S+)\s', profile_text(), re.M)
+        found = re.findall(r'^remote\s+(\S+)\s', profile_text(), re.M)
     except OSError:
         return []
+    return list(dict.fromkeys(found))
 
 
 def latency(address, port=REMOTE_PORT):
@@ -161,12 +191,14 @@ def have_internet():
 
 
 def candidates():
-    """Every gateway advertising OpenVPN over TCP on REMOTE_PORT."""
+    """Every gateway advertising OpenVPN over TCP on any port in REMOTE_PORTS."""
     service = json.loads(fetch(API + 'config/eip-service.json'))
     found = []
     for gateway in service['gateways']:
         transports = gateway['capabilities']['transport']
-        if any(t.get('type') == 'openvpn' and 'tcp' in t.get('protocols', []) and str(REMOTE_PORT) in t.get('ports', []) for t in transports):
+        if any(t.get('type') == 'openvpn' and 'tcp' in t.get('protocols', [])
+               and any(str(port) in t.get('ports', []) for port in REMOTE_PORTS)
+               for t in transports):
             found.append(str(ipaddress.IPv4Address(gateway['ip_address'])))
     if not found:
         raise ValueError('no gateway advertises OpenVPN over TCP')
@@ -192,7 +224,18 @@ def rank(addresses):
 
 def build(remotes, ca, certificate, key):
     lines = ['client', 'dev tun', 'proto tcp-client']
-    lines += ['remote ' + address + ' ' + str(REMOTE_PORT) for address in remotes]
+    # Gateway-major: all of the nearest gateway's ports before the next
+    # gateway's. OpenVPN walks this list in order, and a venue that mangles a
+    # port mangles it for every gateway alike -- so grouping by port would make
+    # the tunnel retry the broken transport sixteen times (eight of them a 60s
+    # TLS timeout apiece) before trying a working one. Grouping by gateway
+    # reaches an alternate transport after a single failure.
+    #
+    # Every Riseup gateway advertises all three ports, and candidates() admits
+    # only gateways offering at least one, so an unserved port costs at most
+    # one refused connect bounded by connect-timeout.
+    lines += ['remote ' + address + ' ' + str(port)
+              for address in remotes for port in REMOTE_PORTS]
     lines += ['connect-timeout ' + str(CONNECT_TIMEOUT), 'nobind', 'persist-key', 'persist-tun',
               'cipher AES-256-GCM', 'data-ciphers AES-256-GCM', 'auth SHA512', 'remote-cert-tls server',
               # Each gateway presents its own CN (vpn23-mia, vpn10-mtl, ...), so
