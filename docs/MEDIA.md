@@ -42,12 +42,11 @@ ansible-playbook -i inventory/hosts.yml playbooks/site.yml \
 The script skips linuxserver's `-lsNNN` build suffix and treats a short pin
 like `"1"` as deliberately tracking a major line, so it only reports real
 moves. It compares against each project's latest **release**, and a few
-projects tag releases differently from their published images — Maintainerr
-currently publishes a v3 release with no v3 image — so check a tag exists
-before applying it:
+projects tag releases differently from their published images, so check a tag
+exists before applying it:
 
 ```bash
-docker manifest inspect ghcr.io/jorenn92/maintainerr:3.31.0
+docker manifest inspect ghcr.io/maintainerr/maintainerr:3.33.0
 ```
 
 ### Turning the VPN on
