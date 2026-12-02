@@ -48,11 +48,7 @@ media_versions:
   seerr: "v3.5.1"
   audiobookrequest: "1.11.0"
   readmeabook: "1.2.13"
-  # Held at 2.19.0 deliberately: the project's latest GitHub release is
-  # v3.31.0 but no matching container image is published, so the newer tag
-  # cannot be pulled. scripts/media-check-updates.sh will keep reporting this
-  # until upstream publishes one.
-  maintainerr: "2.19.0"
+  maintainerr: "3.33.0"
   jellystat: "1.1.12"
   # PostgreSQL major upgrades are NOT automatic - a new major refuses to start
   # on an old cluster's data. Treat a change here as a migration, not a bump.
