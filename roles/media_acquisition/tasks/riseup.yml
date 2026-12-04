@@ -13,7 +13,10 @@
 - name: Obtain a valid Riseup VPN client certificate
   ansible.builtin.command: /usr/local/bin/frey-riseup-renew
   register: riseup_certificate
-  changed_when: "'updated' in riseup_certificate.stdout"
+  # `rejoined` is the helper having moved the download clients back into
+  # Gluetun's current network namespace, which is a change to the host even
+  # though the certificate itself was untouched.
+  changed_when: "'updated' in riseup_certificate.stdout or 'rejoined' in riseup_certificate.stdout"
   when:
     - media_vpn.enabled | bool
     - media_vpn.riseup | default(false) | bool

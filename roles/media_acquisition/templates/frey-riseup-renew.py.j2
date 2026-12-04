@@ -157,6 +157,35 @@ def current_remotes():
     return list(dict.fromkeys(found))
 
 
+def profile_ports_are_stale():
+    """True only when the profile positively disagrees with REMOTE_PORTS.
+
+    Reachability cannot decide this, and that gap would have made the
+    three-port change dead code. A profile written when REMOTE_PORTS was a
+    single port stays perfectly reachable, so main() reported `unchanged`
+    forever and the alternate transports never reached the tunnel. Worse, the
+    venue that makes them necessary is exactly the one where port 80 keeps
+    answering -- a transparent HTTP proxy completes the TCP handshake, so the
+    probe succeeds while no tunnel can be established -- so a failed probe
+    would never trigger the rewrite either. The alternate ports have to be in
+    the profile BEFORE the van reaches such a venue.
+
+    Conservative on purpose: an unreadable or remote-less profile returns
+    False rather than forcing a rebuild of a tunnel this function cannot
+    judge. still_valid() already rejects a profile it cannot read.
+    """
+    try:
+        text = profile_text()
+    except OSError:
+        return False
+    offered = {}
+    for address, port in re.findall(r'^remote\s+(\S+)\s+(\d+)', text, re.M):
+        offered.setdefault(address, set()).add(int(port))
+    if not offered:
+        return False
+    return any(ports != set(REMOTE_PORTS) for ports in offered.values())
+
+
 def latency(address, port=REMOTE_PORT):
     """Seconds to complete a TCP handshake, or None if nothing answers."""
     start = time.monotonic()
@@ -285,24 +314,106 @@ def tunnel_is_current():
         return False
 
 
+def network_namespace(container):
+    """The inode of a container's network namespace, or None if not running.
+
+    `docker inspect` cannot answer this question. A restarted container keeps
+    its ID, and its clients keep pointing at `container:<that id>`, so every
+    field Docker exposes still agrees while the namespace behind it has been
+    replaced. The inode under /proc is the only honest comparison, and it is
+    why this fault is invisible to `docker ps`, to the healthchecks and to
+    Traefik alike.
+
+    A client that is not running is not stranded -- the gate stops some of
+    these deliberately when the van is off-grid -- so a dead container reads
+    as None and is skipped rather than recreated.
+    """
+    try:
+        pid = subprocess.check_output(['docker', 'inspect', '-f', '{{ '{{' }}.State.Pid{{ '}}' }}', container], stderr=subprocess.DEVNULL, text=True).strip()
+    except subprocess.SubprocessError:
+        return None
+    if not pid or pid == '0':
+        return None
+    try:
+        return os.readlink('/proc/' + pid + '/ns/net')
+    except OSError:
+        return None
+
+
+def stranded_clients():
+    """Running clients attached to a namespace that is no longer Gluetun's."""
+    vpn = network_namespace('gluetun')
+    if vpn is None:
+        return []
+    return [name for name in CLIENTS
+            if network_namespace(name) not in (None, vpn)]
+
+
+def rejoin_stranded_clients():
+    """Repair clients left behind by a Gluetun restart. True if any were.
+
+    This runs on every invocation, timer included, because a stranded client
+    cannot repair itself and nothing else in the stack notices: every
+    container reports Up (healthy), Traefik answers 502 rather than 404 (the
+    router still exists -- Gluetun is healthy, it is simply listening in a
+    different namespace), and frey-media-gate reads that 502 as "qBittorrent
+    login failed" and so refuses to resume downloads. The visible symptom is
+    nothing downloading, with no error anywhere that names a cause.
+
+    restart_vpn_and_clients() no longer strands them, but a `docker restart
+    gluetun` by hand, an OOM kill or a run killed mid-rebuild all still can,
+    so the stack repairs the state rather than trusting the one code path.
+    """
+    stranded = stranded_clients()
+    if not stranded:
+        return False
+    recreate_clients()
+    return True
+
+
+def recreate_clients():
+    """Move every download client into Gluetun's current network namespace.
+
+    Restarting Gluetun gives it a NEW namespace while every
+    network_mode:service:gluetun client stays attached to the old one -- which
+    has no tun0 and no route out. Only recreating a client moves it.
+    """
+    if CLIENTS:
+        subprocess.run(['docker', 'compose', '-f', STACK, 'up', '-d', '--no-deps', '--force-recreate'] + CLIENTS, check=True, stdout=subprocess.DEVNULL)
+
+
 def restart_vpn_and_clients():
     subprocess.run(['docker', 'restart', 'gluetun'], check=True, stdout=subprocess.DEVNULL)
+    healthy = False
     for _ in range(60):
         state = subprocess.check_output(['docker', 'inspect', '-f', '{{ '{{' }}.State.Health.Status{{ '}}' }}', 'gluetun'], text=True).strip()
         if state == 'healthy':
+            healthy = True
             break
         time.sleep(3)
-    else:
-        raise RuntimeError('VPN did not become healthy')
-    # Restarting a container creates a new network namespace. Recreate every
-    # network_mode:service:gluetun client so none remains in the old one.
-    if CLIENTS:
-        subprocess.run(['docker', 'compose', '-f', STACK, 'up', '-d', '--no-deps', '--force-recreate'] + CLIENTS, check=True, stdout=subprocess.DEVNULL)
+    # Recreate the clients whether or not the tunnel came up, and note the
+    # order: this used to raise on an unhealthy tunnel BEFORE recreating them,
+    # which is how 2026-12-02 happened. The dispatcher hook fired on a bad
+    # uplink, Gluetun restarted into a new namespace, the tunnel did not go
+    # healthy inside 180s, the RuntimeError aborted the function -- and the
+    # four clients were left in the dead namespace permanently. Gluetun
+    # recovered on its own an hour later; nothing ever moved them. qBittorrent
+    # sat at connection_status "disconnected" with 0 DHT nodes for two days
+    # while reporting Up (healthy), because its healthcheck talks to
+    # 127.0.0.1 inside the stale namespace and that still answers.
+    #
+    # Clients in a namespace whose tunnel is down is a correct, self-healing
+    # state: the killswitch holds, and they get egress the moment the tunnel
+    # comes up. Clients in an abandoned namespace is a dead end. So the
+    # recreate is unconditional and the health verdict is reported afterwards.
+    recreate_clients()
     stamp()
     # missing_ok: the lock makes a concurrent delete impossible now, but dying
     # here would undo a rebuild that already succeeded, which is the worst
     # possible moment to fail.
     pathlib.Path(PENDING).unlink(missing_ok=True)
+    if not healthy:
+        raise RuntimeError('VPN did not become healthy')
 
 
 def stamp():
@@ -350,11 +461,17 @@ def obtain():
 
 
 def main():
+    # Before anything else, and regardless of why this run happened: a client
+    # sitting in an abandoned network namespace has no route out, and no
+    # amount of correct certificate or gateway state fixes that.
+    if rejoin_stranded_clients():
+        print('rejoined')
+        return
     material = existing_material() if still_valid() else None
     # Two independent reasons to rewrite the profile: the certificate is near
     # expiry, or the gateways in it have gone away. Only ever checking the
     # first is what left the tunnel pointed at a dead gateway indefinitely.
-    if material and reachable(current_remotes()):
+    if material and not profile_ports_are_stale() and reachable(current_remotes()):
         if '--restart' in sys.argv and os.path.exists(PENDING):
             if not container_exists():
                 # A first install, mid-deploy: Compose has not created the

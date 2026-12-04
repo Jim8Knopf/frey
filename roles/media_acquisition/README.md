@@ -561,8 +561,8 @@ Three things keep that from turning into churn:
 
 Read the outcome from the journal, not by running it by hand:
 `sudo journalctl -u 'frey-riseup-renew*'`. One line per run — `unchanged`,
-`offline`, `busy`, `deferred`, `updated` or `reconnected` — and only the last
-two mean the tunnel actually moved.
+`offline`, `busy`, `deferred`, `rejoined`, `updated` or `reconnected` — and
+only the last three mean something actually moved.
 
 Enabling it with no credentials fails the deploy immediately with
 instructions, rather than starting an unconfigured tunnel that looks like a
@@ -590,6 +590,78 @@ deliberately:
 # connection. Needs the explicit flag: a plain deploy never pulls.
 ansible-playbook ... --tags media_update -e media_update=true
 ```
+
+### Restarting Gluetun strands its clients, and nothing reports it
+
+**Restarting Gluetun gives it a new network namespace. Every
+`network_mode: service:gluetun` client stays attached to the old one**, which
+has no `tun0` and no route out. Only recreating a client moves it, which is
+why `restart_vpn_and_clients()` always does both.
+
+This is the single most deceptive fault in the stack, because every check you
+would reach for says the system is fine:
+
+| What you check | What it says | Why |
+| --- | --- | --- |
+| `docker ps` | `Up (healthy)` for all of them | each healthcheck talks to `127.0.0.1` *inside the stale namespace*, and that still answers |
+| `docker inspect` | `NetworkMode: container:<id>`, matching Gluetun | a restarted container keeps its ID; only the namespace behind it was replaced |
+| Gluetun's own egress | the correct Riseup address | Gluetun is genuinely fine — it is the clients that are elsewhere |
+| qBittorrent's API | `last_external_address_v4` still set | a cached value from its last working connection |
+| Traefik | **502**, not 404 | the router exists (Gluetun is healthy), it just forwards to a port nothing listens on in that namespace |
+| `frey-media-gate` | `qBittorrent login failed - leaving downloads alone` | it reads that 502 and refuses to resume, so every torrent stays stopped |
+
+So the presenting symptom is **nothing downloading, with no error anywhere
+that names a cause** — and a 502 from a healthy container sends you to the
+middleware and the labels, which are not the problem.
+
+The one honest test is the namespace inode, because it is the only thing that
+differs:
+
+```bash
+for c in gluetun qbittorrent prowlarr jackett slskd byparr; do
+  pid=$(docker inspect -f '{{.State.Pid}}' $c)
+  printf '%-12s %s\n' "$c" "$(sudo readlink /proc/$pid/ns/net)"
+done
+```
+
+Any client whose inode differs from Gluetun's is stranded. Two corroborating
+one-liners: `docker exec qbittorrent curl -s --max-time 10 https://ipinfo.io/ip`
+fails outright while the same command in `gluetun` succeeds, and
+`/api/v2/transfer/info` reads `"connection_status":"disconnected"` with
+`"dht_nodes":0`.
+
+The repair never touches the tunnel — recreate only the clients:
+
+```bash
+cd /opt/frey/stacks/media_acquisition
+sudo docker compose up -d --no-deps --force-recreate qbittorrent prowlarr jackett byparr
+```
+
+`frey-riseup-renew` now does this by itself, on **every** run including the
+hourly timer, and reports `rejoined`. Two separate defects had to be fixed to
+get there, and both are worth remembering:
+
+- **The recreate was conditional on the tunnel coming up.** It sat after a
+  `raise RuntimeError('VPN did not become healthy')`, so on 2026-12-02 the
+  dispatcher hook fired on a bad uplink, Gluetun restarted into a new
+  namespace, the tunnel missed the 180s wait, and the exception aborted the
+  function before the clients were moved. Gluetun recovered on its own; the
+  four clients never did, and sat stranded for two days. Clients in a
+  namespace whose tunnel is down recover by themselves — the killswitch holds
+  and they get egress when it comes up. Clients in an abandoned namespace are
+  a dead end. **So the recreate is unconditional and the health verdict is
+  raised afterwards.**
+- **`tunnel_is_current()` was asking the wrong question.** It compares
+  Gluetun's start time against the profile's mtime, which stayed true
+  throughout, so every later run cleared the pending marker and printed
+  `unchanged` while the clients sat in a dead namespace. A start time says
+  nothing about where the clients are. The namespace check is now a separate,
+  unconditional step — the stack repairs the observed state rather than
+  trusting the one code path that was supposed to maintain it.
+
+The same shape as the rest of this file: **a setting correct on disk is not
+the setting the kernel is running**, and here, a container correct in
+`docker inspect` is not a container on the network you think it is.
 
 ## Download Speed
 

@@ -235,6 +235,24 @@ network's own resolver. `frey-media-dns-upstream` falls back to that resolver
 while ours are unreachable; `frey-media-dns-upstream status` says which set is
 live. Don't go reading Prowlarr's logs until that says `preferred` or `uplink`.
 
+**Nothing downloading with every container `Up (healthy)` is the Gluetun
+namespace trap.** Restarting Gluetun gives it a *new* network namespace while
+every `network_mode: service:gluetun` client stays in the old one — no `tun0`,
+no route out. Only recreating a client moves it. Nothing reports this: the
+healthchecks pass because they talk to `127.0.0.1` inside the stale namespace,
+`docker inspect` still shows `container:<id>` matching (the ID survives a
+restart, only the namespace behind it changed), Traefik answers **502 not 404**
+because the router does exist, and `frey-media-gate` reads that 502 as
+`qBittorrent login failed` and refuses to resume — so every torrent stays
+stopped. The one honest test is the inode:
+`sudo readlink /proc/$(docker inspect -f '{{.State.Pid}}' <name>)/ns/net`,
+compared against Gluetun's. Repair with
+`docker compose up -d --no-deps --force-recreate qbittorrent prowlarr jackett byparr`.
+`frey-riseup-renew` now detects and repairs this on every run (`rejoined`);
+it caused a two-day outage on 2026-12-02 because the recreate sat *after* a
+`raise` that fired when the tunnel missed its 180s health wait. See
+`roles/media_acquisition/README.md`.
+
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
 competes with the gateway for CPU, so quality profiles chase direct play
 (H.264 + AAC, 1080p, reject 2160p/HDR-only/AV1) rather than relying on
