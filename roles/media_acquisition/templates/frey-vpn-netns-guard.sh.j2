@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# =============================================================================
+# frey-vpn-netns-guard - keep the download clients inside Gluetun's namespace
+# Managed by Ansible role: media_acquisition. Do not edit on the Pi.
+# =============================================================================
+#
+# THE FAULT THIS REPAIRS
+#
+# Restarting Gluetun gives it a NEW network namespace. Every
+# `network_mode: service:gluetun` client stays attached to the old one, which
+# has no tun0 and no route out. Only recreating a client moves it.
+#
+# Nothing in the stack reports that, which is what makes it expensive. Every
+# container stays `Up (healthy)`, because each healthcheck talks to 127.0.0.1
+# inside the stale namespace and that still answers. `docker inspect` still
+# shows `container:<id>` matching Gluetun, because the container ID survives a
+# restart and only the namespace behind it changed. Traefik answers 502 rather
+# than 404 - the router exists, it just forwards to a port nothing listens on
+# in that namespace - and frey-media-gate reads that 502 as "qBittorrent login
+# failed" and refuses to resume, so every torrent stays stopped with a healthy
+# swarm. What the van sees is nothing downloading and no error naming a cause.
+#
+# Measured 2026-12-02: two days of exactly that, because the Riseup helper's
+# client-recreate sat behind a `raise` that fired when the tunnel missed its
+# 180s health wait.
+#
+# WHY THIS EXISTS SEPARATELY FROM frey-riseup-renew
+#
+# The helper now recreates the clients unconditionally and re-checks on every
+# run, so it repairs this too - but it only runs hourly, or when NetworkManager
+# reports an uplink event. An hour of nothing downloading is still an hour. And
+# the helper is only ONE of the ways Gluetun's namespace can change: a manual
+# `docker restart gluetun`, an OOM kill, a `docker compose up` that recreates
+# only the tunnel, or the helper itself being killed mid-rebuild all strand the
+# clients with no uplink event to notice it.
+#
+# So this watches the invariant rather than any of the paths that break it:
+# every client must share Gluetun's namespace. That is cheap to check and
+# unambiguous, and the repair is the same single command every time.
+#
+# WHY A TIMER AND NOT `docker events`
+#
+# Reacting to Gluetun's start event would heal in seconds rather than up to a
+# minute, but it needs a long-running daemon, and a daemon that dies quietly
+# recreates precisely the problem this is here to end. A timer has no state to
+# lose: if a run is missed the next one repairs it anyway. One minute is far
+# inside the time it takes anyone to notice a download has stopped.
+#
+# RUN IT BY HAND
+#
+#   frey-vpn-netns-guard status   report, change nothing
+#   frey-vpn-netns-guard heal     repair if needed (the timer's mode)
+# =============================================================================
+set -uo pipefail
+
+VPN_CONTAINER="{{ media_acquisition.vpn.container_name }}"
+STACK="{{ media_acquisition.stack_dir }}/docker-compose.yml"
+METRIC_DIR="{{ frey.base_dir }}/metrics/textfile"
+METRIC_FILE="${METRIC_DIR}/media_vpn_netns.prom"
+# Deliberately the Riseup helper's lock, not one of our own. That helper
+# recreates these same services as the last step of a tunnel rebuild, and two
+# concurrent `compose up --force-recreate` runs against one service is the one
+# way this guard could make things worse than the fault it repairs.
+LOCK="{{ media_acquisition.netns_guard.lock_file | default('/run/frey-riseup-renew.lock') }}"
+STATE_DIR="${FREY_NETNS_GUARD_STATE_DIR:-/run/frey-vpn-netns-guard}"
+REPAIR_COUNT="${STATE_DIR}/repairs"
+
+# The same list the Riseup helper recreates, derived the same way, so the two
+# can never disagree about which services live in the tunnel's namespace.
+CLIENTS=(
+{% for name in ['qbittorrent', 'prowlarr', 'slskd', 'jackett', 'byparr'] %}
+{% if media_acquisition.services[name].enabled %}
+  "{{ media_acquisition.services[name].container_name | default(name) }}"
+{% endif %}
+{% endfor %}
+)
+
+log() { logger -t frey-vpn-netns-guard -- "$*"; [ -t 1 ] && echo "$*"; }
+
+mkdir -p "${STATE_DIR}" 2>/dev/null || true
+
+declare -A NAMESPACE
+
+# -----------------------------------------------------------------------------
+# Reading the namespaces
+#
+# `docker inspect` cannot answer "are these in the same namespace": a
+# restarted container keeps its ID, so every field Docker exposes still agrees
+# while the namespace behind it has been replaced. The inode under /proc is
+# the only honest comparison, and it is why this fault is invisible to
+# `docker ps`, to the healthchecks and to Traefik alike.
+#
+# One inspect call for every container rather than one apiece: this runs every
+# minute forever on a Pi that is usually also transcoding.
+# -----------------------------------------------------------------------------
+
+read_namespaces() {
+  local name pid ns
+  NAMESPACE=()
+  while read -r name pid; do
+    [ -n "${name}" ] || continue
+    name="${name#/}"
+    # A container that is not running has pid 0 and no namespace. That is not
+    # "stranded" - frey-media-gate stops some of these on purpose when the van
+    # is off-grid, and recreating one would start it behind the gate's back.
+    [ -n "${pid:-}" ] && [ "${pid}" != "0" ] || continue
+    ns="$(readlink "/proc/${pid}/ns/net" 2>/dev/null)" || continue
+    [ -n "${ns}" ] || continue
+    NAMESPACE["${name}"]="${ns}"
+  done < <(docker inspect -f '{% raw %}{{.Name}} {{.State.Pid}}{% endraw %}' "${VPN_CONTAINER}" "${CLIENTS[@]}" 2>/dev/null)
+}
+
+stranded_clients() {
+  local vpn name ns
+  vpn="${NAMESPACE[${VPN_CONTAINER}]:-}"
+  # No tunnel running means nothing to compare against - a first install
+  # mid-deploy, or the stack deliberately down. Never a repair.
+  [ -n "${vpn}" ] || return 0
+  for name in "${CLIENTS[@]}"; do
+    ns="${NAMESPACE[${name}]:-}"
+    [ -n "${ns}" ] || continue
+    [ "${ns}" = "${vpn}" ] || printf '%s\n' "${name}"
+  done
+}
+
+# -----------------------------------------------------------------------------
+# Metrics
+#
+# Written only when the textfile directory exists, so this keeps working with
+# monitoring switched off and never creates monitoring's directories for it.
+# -----------------------------------------------------------------------------
+
+emit_metrics() {
+  local stranded="$1" state="$2" repairs=0
+  [ -d "${METRIC_DIR}" ] || return 0
+  [ ! -r "${REPAIR_COUNT}" ] || read -r repairs < "${REPAIR_COUNT}" || repairs=0
+  [[ "${repairs}" =~ ^[0-9]+$ ]] || repairs=0
+  {
+    echo "# HELP frey_vpn_clients_stranded Download clients attached to a network namespace Gluetun no longer uses."
+    echo "# TYPE frey_vpn_clients_stranded gauge"
+    echo "frey_vpn_clients_stranded ${stranded}"
+    echo "# HELP frey_vpn_netns_guard_repairs_total Times the guard has moved clients back into the tunnel's namespace."
+    echo "# TYPE frey_vpn_netns_guard_repairs_total counter"
+    echo "frey_vpn_netns_guard_repairs_total ${repairs}"
+    echo "# HELP frey_vpn_netns_guard_state Outcome of the last run."
+    echo "# TYPE frey_vpn_netns_guard_state gauge"
+    local s
+    for s in ok repaired deferred failed; do
+      if [ "${s}" = "${state}" ]; then
+        echo "frey_vpn_netns_guard_state{state=\"${s}\"} 1"
+      else
+        echo "frey_vpn_netns_guard_state{state=\"${s}\"} 0"
+      fi
+    done
+    echo "# HELP frey_vpn_netns_guard_last_run_seconds Unix time of the last guard run."
+    echo "# TYPE frey_vpn_netns_guard_last_run_seconds gauge"
+    echo "frey_vpn_netns_guard_last_run_seconds $(date +%s)"
+  } > "${METRIC_FILE}.tmp" && mv "${METRIC_FILE}.tmp" "${METRIC_FILE}"
+}
+
+bump_repairs() {
+  local repairs=0
+  [ ! -r "${REPAIR_COUNT}" ] || read -r repairs < "${REPAIR_COUNT}" || repairs=0
+  [[ "${repairs}" =~ ^[0-9]+$ ]] || repairs=0
+  printf '%s\n' "$((repairs + 1))" > "${REPAIR_COUNT}" 2>/dev/null || true
+}
+
+# -----------------------------------------------------------------------------
+# Actions
+# -----------------------------------------------------------------------------
+
+# NOTE: a dollar-brace-hash sequence opens a Jinja comment, so every
+# bash array-length form below is wrapped in a raw block. Same
+# convention as roles/monitoring/templates/frey-monitor-watchdog.sh.j2.
+heal() {
+  local stranded=() remaining=()
+  read_namespaces
+  mapfile -t stranded < <(stranded_clients)
+  if [ "{% raw %}${#stranded[@]}{% endraw %}" -eq 0 ]; then
+    emit_metrics 0 ok
+    return 0
+  fi
+
+  # `exec` with no command applies its redirections to THIS shell, which is
+  # why there is no `2>/dev/null` here: it would permanently discard every
+  # diagnostic the rest of the run produces, `bash -x` output included. That
+  # is how this line was found -- a trace that simply stopped mid-function.
+  # The lock lives in /run and this runs as root, so a failure to open it
+  # means a broken host and deserves to be loud rather than swallowed.
+  exec 9>"${LOCK}"
+  if ! flock -n 9 2>/dev/null; then
+    log "{% raw %}${#stranded[@]}{% endraw %} client(s) stranded, but the Riseup helper holds the lock: it recreates them as its own last step"
+    emit_metrics "{% raw %}${#stranded[@]}{% endraw %}" deferred
+    return 0
+  fi
+
+  log "stranded in a namespace Gluetun no longer uses: ${stranded[*]} - recreating"
+  # Only the stranded ones. A client already in the right namespace is working,
+  # and restarting it would interrupt downloads for nothing.
+  if ! docker compose -f "${STACK}" up -d --no-deps --force-recreate "${stranded[@]}" >/dev/null 2>&1; then
+    log "recreate failed; the next run retries"
+    emit_metrics "{% raw %}${#stranded[@]}{% endraw %}" failed
+    return 1
+  fi
+  bump_repairs
+
+  read_namespaces
+  mapfile -t remaining < <(stranded_clients)
+  if [ "{% raw %}${#remaining[@]}{% endraw %}" -ne 0 ]; then
+    log "still stranded after recreating: ${remaining[*]}"
+    emit_metrics "{% raw %}${#remaining[@]}{% endraw %}" failed
+    return 1
+  fi
+  log "rejoined the tunnel namespace: ${stranded[*]}"
+  emit_metrics 0 repaired
+  return 0
+}
+
+status() {
+  local stranded=()
+  read_namespaces
+  mapfile -t stranded < <(stranded_clients)
+  printf '%-14s %s\n' "${VPN_CONTAINER}" "${NAMESPACE[${VPN_CONTAINER}]:-<not running>}"
+  local name
+  for name in "${CLIENTS[@]}"; do
+    printf '%-14s %s\n' "${name}" "${NAMESPACE[${name}]:-<not running>}"
+  done
+  if [ "{% raw %}${#stranded[@]}{% endraw %}" -eq 0 ]; then
+    echo "all running clients share the tunnel's namespace"
+  else
+    echo "stranded: ${stranded[*]}"
+  fi
+}
+
+case "${1:-heal}" in
+  heal) heal ;;
+  status) status ;;
+  *)
+    echo "usage: $(basename "$0") {heal|status}" >&2
+    exit 2
+    ;;
+esac

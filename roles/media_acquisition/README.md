@@ -637,9 +637,51 @@ cd /opt/frey/stacks/media_acquisition
 sudo docker compose up -d --no-deps --force-recreate qbittorrent prowlarr jackett byparr
 ```
 
-`frey-riseup-renew` now does this by itself, on **every** run including the
-hourly timer, and reports `rejoined`. Two separate defects had to be fixed to
-get there, and both are worth remembering:
+You should not have to. **Three layers repair this without anyone in the
+van**, and they are deliberately independent:
+
+| Layer | Catches it within | Depends on |
+| --- | --- | --- |
+| `frey-vpn-netns-guard.timer` | ~1 minute | nothing but Docker |
+| `frey-riseup-renew` (every run, timer or uplink hook) | ≤1 hour | the Riseup helper running at all |
+| `FreyVpnClientsStranded` alert, critical after 10m | notifies | Prometheus + Alertmanager |
+
+`frey-vpn-netns-guard` is the one that matters day to day. It compares the
+netns inode of every client against Gluetun's once a minute and recreates
+whatever drifted — **only** the drifted ones, because a client already in the
+right namespace is working and restarting it would interrupt a download for
+nothing. `frey-vpn-netns-guard status` prints the inodes and says who is
+stranded.
+
+It watches the **invariant**, not any of the paths that break it, which is the
+point: `frey-riseup-renew` was only ever one way for the namespace to change.
+A manual `docker restart gluetun`, an OOM kill, a `compose up` that recreates
+just the tunnel, or that helper being killed mid-rebuild all strand the
+clients with no uplink event to notice.
+
+It takes **the Riseup helper's lock**, not one of its own. That helper
+recreates these same services as the last step of a tunnel rebuild, and two
+concurrent `compose up --force-recreate` runs against one service is the only
+way this guard could do harm. A held lock means stand down and report
+`deferred`; the helper finishes the job.
+
+A timer rather than a `docker events` watcher, on purpose: reacting to the
+start event would heal in seconds instead of a minute, but it needs a
+long-running daemon, and a daemon that dies quietly recreates exactly the
+problem this is here to end. A timer has no state to lose — a missed run is
+repaired by the next one.
+
+Two metrics land in the textfile directory as `media_vpn_netns.prom`:
+`frey_vpn_clients_stranded` and `frey_vpn_netns_guard_repairs_total`. The
+first is what the alert reads; a non-zero reading that survives ten minutes
+means the **guard** is broken, not that Gluetun restarted — that is normal and
+self-healing — and that nothing has downloaded since, which is why it is
+critical rather than a warning. A rising repair counter with no alert is the
+system working.
+
+`frey-riseup-renew` also repairs it on **every** run including the hourly
+timer, and reports `rejoined`. Two separate defects had to be fixed to get
+there, and both are worth remembering:
 
 - **The recreate was conditional on the tunnel coming up.** It sat after a
   `raise RuntimeError('VPN did not become healthy')`, so on 2026-12-02 the

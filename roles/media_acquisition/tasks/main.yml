@@ -17,6 +17,9 @@
 - name: Deploy the Compose stack
   ansible.builtin.import_tasks: compose.yml
 
+- name: Keep the download clients in the VPN namespace
+  ansible.builtin.import_tasks: vpn_netns_guard.yml
+
 - name: Configure resolver upstream selection
   ansible.builtin.import_tasks: resolver_upstream.yml
 

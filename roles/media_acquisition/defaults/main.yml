@@ -119,6 +119,27 @@ media_acquisition:
   # `nmcli networking connectivity` reporting "portal" counts as NOT usable,
   # which is the whole point.
   # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # VPN NAMESPACE GUARD
+  #
+  # Restarting Gluetun gives it a new network namespace and leaves every
+  # `network_mode: service:gluetun` client in the old one, with no route out
+  # and nothing anywhere reporting it -- see frey-vpn-netns-guard's own header
+  # and roles/media_acquisition/README.md. The guard re-checks the invariant
+  # and recreates whatever drifted.
+  # ---------------------------------------------------------------------------
+  netns_guard:
+    enabled: true
+    # Every minute. The check is one `docker inspect` and a readlink per
+    # container, and the cost of missing the fault is that nothing downloads
+    # until somebody notices -- which took two days once already.
+    interval: 1min
+    # The Riseup helper's lock, shared on purpose: it recreates these same
+    # services at the end of a tunnel rebuild, and two concurrent
+    # `compose up --force-recreate` runs against one service is the only way
+    # this guard could do harm.
+    lock_file: /run/frey-riseup-renew.lock
+
   uplink_gating:
     mode: pause
     grace_seconds: 300

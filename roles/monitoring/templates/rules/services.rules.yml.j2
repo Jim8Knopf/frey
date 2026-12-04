@@ -297,6 +297,57 @@ groups:
   # Neither is fixed by redeploying. The backlog is recovered by re-queueing
   # it: scripts/immich-reprocess.sh.
   # ============================================================================
+  - name: frey_vpn
+    rules:
+
+      - alert: FreyVpnClientsStranded
+        # Restarting Gluetun gives it a NEW network namespace and leaves every
+        # `network_mode: service:gluetun` client in the old one, with no route
+        # out. Nothing else in this file can see that: the containers stay
+        # `Up (healthy)` because their healthchecks talk to 127.0.0.1 inside
+        # the stale namespace, the probes get 502 from Traefik rather than a
+        # down router, and the download gate reads that 502 as a failed
+        # qBittorrent login and quietly stops resuming. It cost two days on
+        # 2026-12-02 with no alert firing anywhere.
+        expr: frey_vpn_clients_stranded > 0
+        # frey-vpn-netns-guard repairs this within a minute. Ten minutes of it
+        # therefore does not mean "Gluetun restarted" -- that is normal and
+        # self-healing -- it means the guard itself is not working, and that
+        # nothing has downloaded since. That is worth waking someone for.
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ go }} $value {{ og }} download client(s) are outside the VPN namespace'
+          description: >-
+            Gluetun restarted into a new network namespace and the clients did
+            not follow, and frey-vpn-netns-guard has not repaired it for ten
+            minutes. Nothing is downloading, and every container will still
+            report healthy. Check `frey-vpn-netns-guard status` for which ones
+            drifted and `systemctl status frey-vpn-netns-guard.timer`; the
+            manual repair is `docker compose -f
+            /opt/frey/stacks/media_acquisition/docker-compose.yml up -d
+            --no-deps --force-recreate <names>`.
+            roles/media_acquisition/README.md has the full diagnosis.
+
+      - alert: FreyVpnNetnsGuardFailing
+        # The guard ran and could not fix it -- a compose failure, or the
+        # clients coming back into a namespace that is wrong again. Separate
+        # from the alert above so a repair that keeps bouncing is legible as
+        # itself rather than as a slow outage.
+        expr: frey_vpn_netns_guard_state{state="failed"} == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The VPN namespace guard has been failing to repair for 15m'
+          description: >-
+            frey-vpn-netns-guard found stranded clients and its recreate did
+            not take. Read `journalctl -u frey-vpn-netns-guard` -- the usual
+            cause is Compose refusing because the stack file and the running
+            containers disagree, which a full `--tags media_acquisition`
+            deploy settles.
+
   - name: frey_immich
     rules:
 

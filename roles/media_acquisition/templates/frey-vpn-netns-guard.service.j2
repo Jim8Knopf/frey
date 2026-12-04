@@ -1,0 +1,20 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Keep the download clients in Gluetun's network namespace
+Documentation=file:///usr/local/bin/frey-vpn-netns-guard
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frey-vpn-netns-guard heal
+# A stranded client set must never block boot, and a failed repair is retried
+# by the next timer firing rather than left as a failed unit: the guard exits
+# non-zero only when a recreate did not take, which is itself transient.
+SuccessExitStatus=0 1
+# The repair is one `compose up` for at most five services. Anything longer
+# than this is wedged, and a wedged run must not overlap the next firing.
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

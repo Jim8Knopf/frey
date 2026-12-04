@@ -248,9 +248,15 @@ stopped. The one honest test is the inode:
 `sudo readlink /proc/$(docker inspect -f '{{.State.Pid}}' <name>)/ns/net`,
 compared against Gluetun's. Repair with
 `docker compose up -d --no-deps --force-recreate qbittorrent prowlarr jackett byparr`.
-`frey-riseup-renew` now detects and repairs this on every run (`rejoined`);
-it caused a two-day outage on 2026-12-02 because the recreate sat *after* a
-`raise` that fired when the tunnel missed its 180s health wait. See
+It caused a two-day outage on 2026-12-02 because the recreate sat *after* a
+`raise` that fired when the tunnel missed its 180s health wait. **Three
+independent layers now repair it unattended**: `frey-vpn-netns-guard.timer`
+(~1 min, depends on nothing but Docker — `frey-vpn-netns-guard status` shows
+the inodes), `frey-riseup-renew` on every run (≤1 h, reports `rejoined`), and
+the critical `FreyVpnClientsStranded` alert after 10 minutes, which means the
+*guard* is broken rather than that Gluetun restarted. The guard shares the
+Riseup helper's lock, because two concurrent `compose up --force-recreate`
+runs on one service is the only way it could do harm. See
 `roles/media_acquisition/README.md`.
 
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
