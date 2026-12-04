@@ -222,8 +222,24 @@ dump_sqlite_one() {
   local db="$1" out="$2"
   [ -r "${db}" ] || return 2
   rm -f "${out}"
+  # Read-only first, because it cannot touch the original at all.
+  #
+  # It does not always work, and the reason is worth knowing: reading a
+  # write-ahead-log database needs its -shm file, and a service that is
+  # STOPPED has left a .db and a -wal behind with no -shm to go with them.
+  # A read-only open then fails outright - so every disabled service would
+  # report a permanent dump failure and raise a critical alert nobody can fix.
+  #
+  # The fallback is a normal read-write open of the same online backup API.
+  # That recreates the -shm and replays the log, which is ordinary SQLite
+  # recovery rather than damage, and it is what gets a stopped service's data
+  # into the backup instead of a standing alarm.
   if ! sqlite3 "file:${db}?mode=ro" ".backup '${out}'" 2>/dev/null; then
-    return 1
+    rm -f "${out}"
+    if ! sqlite3 "${db}" ".backup '${out}'" 2>/dev/null; then
+      return 1
+    fi
+    log "dumped ${db} read-write: no -shm, so the service is stopped"
   fi
   # A dump that is not a valid database is worse than no dump, because it
   # looks like a backup. Prove it opens and passes its own integrity check

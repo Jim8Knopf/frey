@@ -239,8 +239,17 @@ backup_databases:
     - "{{ frey.base_dir }}/appdata/slskd/data/transfers.db"
     - "{{ frey.base_dir }}/appdata/local-ai/openwebui/webui.db"
     - "{{ frey.base_dir }}/appdata/local-ai/hermes/state.db"
+    - "{{ frey.base_dir }}/appdata/local-ai/hermes/kanban.db"
+    - "{{ frey.base_dir }}/appdata/local-ai/hermes/projects.db"
+    - "{{ frey.base_dir }}/appdata/local-ai/hermes/shared-state.db"
     - "{{ frey.base_dir }}/appdata/maintainerr/maintainerr.sqlite"
-    - "{{ frey.base_dir }}/appdata/audiobookrequest/db.sqlite3"
+    - "{{ frey.base_dir }}/appdata/cleanuparr/users.db"
+    - "{{ frey.base_dir }}/appdata/dockge/dockge.db"
+    # Not db.sqlite3. The audit caught this one on the real filesystem - the
+    # file-level backup would have excluded the live database and the dump
+    # stage would have skipped a path that does not exist, so this service's
+    # requests would have been in no snapshot and nothing would have said so.
+    - "{{ frey.base_dir }}/appdata/audiobookrequest/db.sqlite"
 
   postgres:
     - container: immich_postgres
@@ -256,8 +265,25 @@ backup_databases:
     - "logs.db"            # *arr application logs
     - "events.db"          # cleanuparr and slskd event streams
     - "search.db"          # slskd's cache of other people's shares
+    - "messaging.db"       # Soulseek chat with strangers
+    - "shares.local.bak.db"  # slskd's own backup of its share cache
     - "staging.db"         # chaptarr's import scratch database
+    - "cache.db"           # chaptarr's cache
     - "webui.db-journal"
+    # Hermes working state. The agent's own scratch: idempotency keys, stored
+    # responses and the cron ledger are all meaningless without the run that
+    # produced them, and all three regenerate.
+    - "hermes/runs_idempotency.db"
+    - "hermes/response_store.db"
+    - "hermes/cron/executions.db"
+    # Open WebUI's RAG vector store. Derived entirely from the documents it
+    # indexed, and large; it rebuilds.
+    - "vector_db/chroma.sqlite3"
+    # An orphan. Left behind by the Jellyfin locked-wizard workaround, which
+    # copied the config tree aside under a timestamped name. The live
+    # database is backed up from appdata/jellyfin; this is a dead copy of an
+    # older one. Delete the directory and this entry can go too.
+    - "_jellyfin-locked-wizard-1793018072/data/data/jellyfin.db"
 
 # ------------------------------------------------------------------------------
 # SCHEDULE
