@@ -1,0 +1,296 @@
+---
+# ==============================================================================
+# BACKUP - what is worth carrying out of the van, and how it leaves
+# ==============================================================================
+# Two independently switchable layers, same as monitoring:
+#
+#   local    an encrypted restic repository on the NVMe. Needs no internet,
+#            so it always runs. Protects against corruption, a bad deploy and
+#            a deleted library - NOT against losing the drive.
+#   offsite  rclone pushes that repository to Internxt when an uplink appears.
+#            This is the layer that survives the van.
+#
+# Turning `offsite` off leaves a working local backup. Turning `local` off
+# leaves nothing, because offsite has nothing to push.
+# ==============================================================================
+
+backup_enable:
+  local: true
+  offsite: true
+
+# ------------------------------------------------------------------------------
+# THE REMOTE
+#
+# READ THIS BEFORE THE FIRST DEPLOY: rclone access to Internxt Drive is sold
+# with the ULTIMATE plan only. Internxt's own help centre says so for both
+# routes it documents - the native backend and the older WebDAV bridge - and
+# steers everyone else to "a lifetime Ultimate plan, which provides 5TB".
+# A lifetime plan on any lower tier will authenticate and then refuse, and the
+# error does not mention your subscription.
+#
+# `type` exists for exactly that case, and all three values work, because
+# stage 2 only ever copies immutable files:
+#
+#   internxt  Internxt Drive through rclone's native backend. Needs Ultimate.
+#             rclone 1.73+. This is the one this module is built around.
+#   webdav    the Internxt CLI's local WebDAV bridge. Slower, and its MKCOL
+#             and COPY gaps break most backup tools - but a plain rclone copy
+#             of immutable files is the one workload it does survive.
+#   s3        Internxt Object Storage, a SEPARATE paid subscription with an
+#             S3-compatible endpoint. Technically the best of the three; it is
+#             not included in a Drive plan.
+#
+# Switching is one value here plus the matching credentials in the vault.
+# ------------------------------------------------------------------------------
+backup_remote:
+  type: internxt
+  # The rclone remote's name. Only ever referenced as "<name>:<path>".
+  name: internxt
+  # Where the repository lands in the account. A plain directory; nothing else
+  # should ever write into it, because stage 2 mirrors deletions into it.
+  path: frey/restic
+
+  # Only read when type is s3 or webdav. Left here rather than in the vault
+  # because an endpoint is not a secret.
+  s3_endpoint: https://s3.internxt.com
+  s3_region: us-east-1
+  webdav_url: http://127.0.0.1:3005
+
+  # Bandwidth. The uplink is shared with everything else in the van, and the
+  # first 100 GB of photos is a long upload on campground Wi-Fi - so the
+  # default deliberately leaves most of the link alone rather than finishing
+  # sooner. Empty string means unlimited.
+  bwlimit: 2M
+  # Internxt is slow to expose a file it has just accepted, so a transfer can
+  # fail once and succeed on retry. Both of these are the documented
+  # workaround, not pessimism.
+  transfers: 2
+  retries: 5
+  # Nothing here is latency-sensitive, and a long timeout is what lets a
+  # transfer ride out a weak signal instead of restarting.
+  timeout: 5m
+
+  # Metered means someone's phone hotspot or a capped campground plan.
+  # Uploading 100 GB of photos over one is expensive at best.
+  skip_when_metered: true
+
+  # The mirror deletes remote files that are gone locally - that is how the
+  # offsite copy stops growing as prune reclaims space. It is also how a local
+  # accident becomes a remote one, so one run may delete at most this many
+  # files before rclone aborts and changes nothing. A prune removes tens to
+  # hundreds of packs; thousands means something happened to the local
+  # repository, and the offsite copy is then the only one left.
+  max_delete: 2000
+
+# ------------------------------------------------------------------------------
+# WHAT GETS BACKED UP
+#
+# One repository, one restic tag per set, each set switchable and with its own
+# retention. Keeping them in one repository is what makes the photos set cheap:
+# restic de-duplicates across every set and every snapshot in it.
+#
+# Measured on this Pi, 2026-12-04:
+#   /opt/frey/appdata      29 GB   of which local-ai 8.9 and monitoring 6.8
+#                                  are excluded below, being re-downloadable
+#                                  model weights and a time-series database
+#   /opt/frey/data/photos 103 GB   the Immich library - IRREPLACEABLE
+#   /opt/frey/data/media  390 GB   excluded: re-acquirable
+#   /opt/frey/docker       63 GB   excluded: rebuilt from pinned images
+#
+# So the offsite footprint is roughly 110 GB before compression and
+# de-duplication. `scripts/backup-check.sh` prints the real number once the
+# first snapshot exists; do not trust the estimate over `restic stats`.
+# ------------------------------------------------------------------------------
+backup_sets:
+  # The small, irreplaceable half: credentials, the user directory, service
+  # configuration, notes, and the consistent database dumps. A few GB, and the
+  # set that actually gets you a working Frey back.
+  - name: system
+    enabled: true
+    paths:
+      - "{{ frey.base_dir }}/appdata"
+      - "{{ frey.base_dir }}/pki"
+      - "{{ frey.base_dir }}/stacks"
+      - "{{ frey.base_dir }}/monitoring"
+      - "{{ frey.base_dir }}/wifi-portal"
+      - "{{ frey.base_dir }}/proxy"
+    # The consistent database dumps are not listed here. They are an
+    # implementation detail of the dump stage, not a choice, so the role adds
+    # its own staging directory to this set - the one named by
+    # backup.staging_set in roles/backup/defaults/main.yml.
+
+  # The Immich library. The one thing in the van that cannot be downloaded
+  # again, and also the only set big enough to matter to a storage plan - so
+  # it is the set to turn off first if the plan is too small.
+  - name: photos
+    enabled: true
+    paths:
+      - "{{ frey.base_dir }}/data/photos"
+
+# Retention, per set. restic forget --tag <set> applies these, and prune then
+# reclaims the space. Photos keep a longer tail because a photo deleted by
+# accident is often noticed months later, while a service configuration is
+# either current or useless.
+backup_retention:
+  system:
+    keep_last: 7
+    keep_daily: 7
+    keep_weekly: 5
+    keep_monthly: 12
+  photos:
+    keep_last: 3
+    keep_daily: 7
+    keep_weekly: 8
+    keep_monthly: 24
+
+# ------------------------------------------------------------------------------
+# EXCLUDES
+#
+# The sets above name whole trees ON PURPOSE, so a service added next month is
+# backed up without anyone remembering to add it. That only stays safe while
+# this list keeps the junk out, so it excludes by KIND rather than by service:
+# caches, transcodes, regenerable artwork, model weights, log databases.
+#
+# The live SQLite files are excluded here and replaced by the dumps in the
+# staging directory. This is the whole reason the dump stage exists: a plain
+# file copy of an open SQLite database gives you a torn file, or one missing
+# everything still sitting in its write-ahead log, and it restores as a
+# corrupt database rather than failing loudly at backup time.
+#
+# `frey-backup audit` exists to stop that trade turning into silent loss: it
+# finds every database excluded by these patterns that no dump covers, and
+# reports it as a metric and a non-zero exit. Run it after adding a service.
+# ------------------------------------------------------------------------------
+backup_excludes:
+  # Live databases - dumped instead. Keep in step with backup_databases.
+  - "*.db"
+  - "*.db-wal"
+  - "*.db-shm"
+  - "*.db-journal"
+  - "*.sqlite"
+  - "*.sqlite3"
+  - "*.sqlite-wal"
+  - "*.sqlite-shm"
+  - "*.sqlite3-wal"
+  - "*.sqlite3-shm"
+
+  # Re-downloadable model weights - 8.9 GB of them, and a pinned URL in
+  # roles/local_ai brings them back.
+  - "{{ frey.base_dir }}/appdata/local-ai/models"
+  - "{{ frey.base_dir }}/appdata/local-ai/hermes/cache"
+
+  # The monitoring stores. Prometheus and Loki hold the van's own history,
+  # which is worth having on the Pi and not worth 7 GB of a storage plan.
+  # Grafana's own database holds the dashboards and IS kept, via its dump.
+  - "{{ frey.base_dir }}/appdata/monitoring/prometheus"
+  - "{{ frey.base_dir }}/appdata/monitoring/loki"
+  - "{{ frey.base_dir }}/appdata/monitoring/alertmanager/nflog"
+
+  # Immich's Postgres data directory: kept as a pg_dumpall instead, because a
+  # file copy of a running Postgres is not restorable and Immich's extensions
+  # need a dump that recreates them.
+  - "{{ frey.base_dir }}/appdata/immich/postgres"
+  - "{{ frey.base_dir }}/appdata/jellystat/db"
+
+  # Caches, thumbnails and transcodes. All regenerable, all large.
+  - "**/cache"
+  - "**/Cache"
+  - "**/transcodes"
+  - "**/model-cache"
+  - "**/MediaCover"
+  - "**/metadata/library"
+  - "**/*.log"
+  - "**/*.log.*"
+  - "**/logs/*.txt"
+  # The *arrs keep their own rolling backups of the databases this module
+  # already dumps properly.
+  - "**/Backups"
+
+# ------------------------------------------------------------------------------
+# DATABASES
+#
+# Every entry here is dumped to the staging directory before restic runs.
+#
+# sqlite: dumped with the online backup API, which takes a read lock, applies
+# the write-ahead log and produces a single consistent file. The *arr log
+# databases are deliberately absent - they are large, they churn, and no
+# restore needs them.
+#
+# postgres: dumped with pg_dumpall inside the container. Immich specifically
+# requires pg_dumpall rather than pg_dump, because its vector extensions have
+# to be recreated by the restore.
+# ------------------------------------------------------------------------------
+backup_databases:
+  sqlite:
+    - "{{ frey.base_dir }}/appdata/identity/lldap/users.db"
+    - "{{ frey.base_dir }}/appdata/identity/authelia/db.sqlite3"
+    - "{{ frey.base_dir }}/appdata/jellyfin/data/data/jellyfin.db"
+    - "{{ frey.base_dir }}/appdata/audiobookshelf/config/absdatabase.sqlite"
+    - "{{ frey.base_dir }}/appdata/navidrome/navidrome.db"
+    - "{{ frey.base_dir }}/appdata/sonarr/sonarr.db"
+    - "{{ frey.base_dir }}/appdata/radarr/radarr.db"
+    - "{{ frey.base_dir }}/appdata/lidarr/lidarr.db"
+    - "{{ frey.base_dir }}/appdata/prowlarr/prowlarr.db"
+    - "{{ frey.base_dir }}/appdata/chaptarr/chaptarr.db"
+    - "{{ frey.base_dir }}/appdata/bazarr/db/bazarr.db"
+    - "{{ frey.base_dir }}/appdata/seerr/db/db.sqlite3"
+    - "{{ frey.base_dir }}/appdata/cleanuparr/cleanuparr.db"
+    - "{{ frey.base_dir }}/appdata/monitoring/grafana/grafana.db"
+    - "{{ frey.base_dir }}/appdata/slskd/data/transfers.db"
+    - "{{ frey.base_dir }}/appdata/local-ai/openwebui/webui.db"
+    - "{{ frey.base_dir }}/appdata/local-ai/hermes/state.db"
+    - "{{ frey.base_dir }}/appdata/maintainerr/maintainerr.sqlite"
+    - "{{ frey.base_dir }}/appdata/audiobookrequest/db.sqlite3"
+
+  postgres:
+    - container: immich_postgres
+      user: immich
+    - container: jellystat-db
+      user: jellystat
+
+  # Databases that match backup_excludes but are deliberately NOT dumped.
+  # `frey-backup audit` reports anything excluded and undumped unless it is
+  # listed here, so this list is the record of a decision rather than an
+  # oversight. Suffix match, one path fragment per line.
+  ignored:
+    - "logs.db"            # *arr application logs
+    - "events.db"          # cleanuparr and slskd event streams
+    - "search.db"          # slskd's cache of other people's shares
+    - "staging.db"         # chaptarr's import scratch database
+    - "webui.db-journal"
+
+# ------------------------------------------------------------------------------
+# SCHEDULE
+#
+# Stage 1 runs nightly. Stage 2 runs far more often but does nothing without a
+# usable uplink, which is the common case - so the cost of a short interval is
+# one nmcli call.
+#
+# Both are systemd timers rather than cron, so a run that fails is visible in
+# `systemctl list-units --failed` and in the metrics, instead of mailing root
+# on a machine nobody reads mail on.
+# ------------------------------------------------------------------------------
+backup_schedule:
+  # Local backup. 03:30 is after the nightly *arr maintenance and well before
+  # anyone is awake to notice the CPU.
+  local: "03:30"
+  local_randomized_delay: 15m
+  # Offsite push.
+  offsite_interval: 30min
+  offsite_randomized_delay: 5m
+
+  # restic check verifies the repository's own structure. Reading every pack
+  # back costs hours and most of the drive's bandwidth, so the nightly run
+  # checks structure only and reads back a small random slice; over a month
+  # that still covers a meaningful fraction of the repository.
+  verify_data_subset: 2%
+  verify_weekday: Sun
+
+# How long a successful local backup may be missing before it is an alert.
+# Two nights, so one failed run is a warning and a pattern is a page.
+backup_alerting:
+  local_stale_hours: 36
+  # The offsite copy legitimately falls behind whenever the van is parked
+  # somewhere without internet, so this is deliberately generous: it is here
+  # to catch "the push has been broken for a fortnight", not "we are off-grid".
+  offsite_stale_hours: 336

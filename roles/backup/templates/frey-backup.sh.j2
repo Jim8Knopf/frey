@@ -1,0 +1,670 @@
+#!/usr/bin/env bash
+# =============================================================================
+# frey-backup - the local half: consistent dumps into an encrypted repository
+# Managed by Ansible role: backup. Do not edit on the Pi.
+# =============================================================================
+#
+# WHAT THIS IS FOR
+#
+# Everything in the van that cannot be downloaded again: the photo library,
+# the user directory, the second-factor secrets, the generated API keys, the
+# certificate authority, the notes, and the service configuration that took
+# months of fiddling to get right.
+#
+# It writes a restic repository onto the NVMe and nothing else. The offsite
+# push is a separate script with a separate timer, because the uplink is not
+# something this one should have to care about.
+#
+# THE DUMP STAGE, AND WHY IT IS NOT OPTIONAL
+#
+# Half the state in this stack is SQLite, and every one of those databases is
+# open and in write-ahead-log mode while the backup runs. Copying such a file
+# gives you either a torn file or one missing everything still in its WAL -
+# and the damage does not show up at backup time. It shows up months later,
+# during a restore, as "database disk image is malformed".
+#
+# So every database named in backup_databases is dumped first, through
+# SQLite's own online backup API, which takes a read lock and applies the WAL.
+# Postgres goes through pg_dumpall. The live files are then EXCLUDED from the
+# file-level backup, and the dumps are backed up in their place.
+#
+# That trade has one failure mode: a database that is excluded and never
+# dumped is silently absent from every backup. `frey-backup audit` is the
+# guard against it, and it runs as part of every backup.
+#
+# RUN IT BY HAND
+#
+#   frey-backup run        # the whole nightly sequence
+#   frey-backup dump       # just the database dumps, into the staging dir
+#   frey-backup audit      # find databases that are excluded but not dumped
+#   frey-backup verify     # restic check
+#   frey-backup restore-test  # restore a database out of the newest snapshot
+#                             # and prove it still opens. The only check that
+#                             # tests the backup rather than the backup job.
+#   frey-backup status     # what is in the repository
+#   frey-backup metrics    # rewrite the .prom file
+#
+# =============================================================================
+
+set -uo pipefail
+
+REPO="{{ backup.repo_dir }}"
+STAGING="{{ backup.staging_dir }}"
+STAGING_SET="{{ backup.staging_set }}"
+STATE_DIR="{{ backup.state_dir }}"
+CACHE_DIR="{{ backup.base_dir }}/cache"
+EXCLUDE_FILE="{{ backup.exclude_file }}"
+TEXTFILE_DIR="{{ backup.textfile_dir }}"
+VERIFY_SUBSET="{{ backup_schedule.verify_data_subset }}"
+VERIFY_WEEKDAY="{{ backup_schedule.verify_weekday }}"
+
+# The repository password lives here and is exported, never passed as an
+# argument: a --password switch would put it in the journal and in ps output
+# for every process on the Pi to read.
+# shellcheck disable=SC1091
+[ -r "{{ backup.env_file }}" ] && . "{{ backup.env_file }}"
+
+export RESTIC_REPOSITORY="${REPO}"
+export RESTIC_CACHE_DIR="${CACHE_DIR}"
+# Keep restic off the cores the gateway and the transcoder need. The backup
+# finishing an hour later costs nothing; FreyHub stuttering costs the evening.
+export GOMAXPROCS="${GOMAXPROCS:-2}"
+
+SETS=(
+{% for set in backup_sets %}
+{% if set.enabled | default(false) | bool %}
+  "{{ set.name }}"
+{% endif %}
+{% endfor %}
+)
+
+set_paths() {
+  case "$1" in
+{% for set in backup_sets %}
+{% if set.enabled | default(false) | bool %}
+    {{ set.name }})
+{% for path in set.paths %}
+      printf '%s\n' "{{ path }}"
+{% endfor %}
+{% if set.name == backup.staging_set %}
+      # The dumps written by the dump stage, included here rather than in
+      # backup_sets because they are a consequence of it, not a choice.
+      printf '%s\n' "${STAGING}"
+{% endif %}
+      ;;
+{% endif %}
+{% endfor %}
+    *) return 1 ;;
+  esac
+}
+
+forget_policy() {
+  case "$1" in
+{% for name, policy in backup_retention.items() %}
+    {{ name }})
+      printf '%s\n' --keep-last {{ policy.keep_last }} \
+        --keep-daily {{ policy.keep_daily }} \
+        --keep-weekly {{ policy.keep_weekly }} \
+        --keep-monthly {{ policy.keep_monthly }}
+      ;;
+{% endfor %}
+    # A set with no policy keeps everything. Better to fill the drive and be
+    # noticed than to throw away the only copy of something.
+    *) return 1 ;;
+  esac
+}
+
+SQLITE_DATABASES=(
+{% for db in backup_databases.sqlite %}
+  "{{ db }}"
+{% endfor %}
+)
+
+POSTGRES_DATABASES=(
+{% for pg in backup_databases.postgres %}
+  "{{ pg.container }} {{ pg.user }}"
+{% endfor %}
+)
+
+# Databases deliberately not dumped. The audit reports anything excluded and
+# undumped that is not matched here, so this list is a decision on the record.
+IGNORED_DATABASES=(
+{% for name in backup_databases.ignored | default([]) %}
+  "{{ name }}"
+{% endfor %}
+)
+
+log() { logger -t frey-backup -- "$*"; [ -t 1 ] && echo "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+mkdir -p "${STATE_DIR}" "${CACHE_DIR}" "${STAGING}"
+chmod 0700 "${STATE_DIR}" "${STAGING}"
+
+# Counters the metrics stage reports. Set as the run proceeds.
+dump_failures=0
+dump_written=0
+backup_failures=0
+undumped=0
+run_started=$(date +%s)
+
+# -----------------------------------------------------------------------------
+# emit - publish the .prom file atomically
+#
+# Same contract as the monitoring collectors: node-exporter will read a
+# half-written file and either report nonsense or drop the entire scrape, so
+# every write goes through a temporary file and a rename.
+# -----------------------------------------------------------------------------
+emit() {
+  local target="${TEXTFILE_DIR}/frey-backup.prom"
+  local tmp="${target}.$$"
+  mkdir -p "${TEXTFILE_DIR}" || return 0
+  cat > "${tmp}" || return 0
+  chmod 0644 "${tmp}"
+  mv -f "${tmp}" "${target}"
+}
+
+require_password() {
+  if [ -z "${RESTIC_PASSWORD:-}" ]; then
+    log "FATAL: no repository password. Set vault_restic_password in the vault and redeploy."
+    return 1
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# THE REPOSITORY
+#
+# Created on first run. Never re-created: `restic init` against an existing
+# repository fails harmlessly, but the check below means a transient read
+# error can never be mistaken for "no repository yet" and start a second one
+# on top of the first.
+# -----------------------------------------------------------------------------
+repo_created=0
+
+ensure_repo() {
+  require_password || return 1
+  if restic cat config >/dev/null 2>&1; then
+    return 0
+  fi
+  # Distinguish "empty directory" from "unreadable repository". Only the first
+  # is allowed to initialise.
+  if [ -e "${REPO}/config" ]; then
+    log "FATAL: ${REPO} holds a repository that cannot be opened - wrong password?"
+    return 1
+  fi
+  mkdir -p "${REPO}"
+  chmod 0700 "${REPO}"
+  if restic init >/dev/null 2>&1; then
+    log "initialised repository at ${REPO}"
+    repo_created=1
+    return 0
+  fi
+  log "FATAL: could not initialise repository at ${REPO}"
+  return 1
+}
+
+# =============================================================================
+# DUMP STAGE
+# =============================================================================
+
+# Dump one SQLite database to a consistent single file.
+#
+# The URI with mode=ro is what makes this correct rather than merely quiet: it
+# opens the database read-only but still APPLIES the write-ahead log, so the
+# dump contains the committed transactions that a plain file copy of the .db
+# would leave behind in the -wal.
+#
+# The result is deliberately NOT compressed. restic compresses and
+# de-duplicates it anyway, and a gzip of a database that changed by one row
+# is a completely different byte stream - which would make every night's
+# dump a full-size new object in the repository instead of a few changed
+# blocks.
+dump_sqlite_one() {
+  local db="$1" out="$2"
+  [ -r "${db}" ] || return 2
+  rm -f "${out}"
+  if ! sqlite3 "file:${db}?mode=ro" ".backup '${out}'" 2>/dev/null; then
+    return 1
+  fi
+  # A dump that is not a valid database is worse than no dump, because it
+  # looks like a backup. Prove it opens and passes its own integrity check
+  # before letting it count.
+  local verdict
+  verdict=$(sqlite3 "${out}" 'PRAGMA integrity_check;' 2>/dev/null | head -n1)
+  [ "${verdict}" = "ok" ] || return 1
+  return 0
+}
+
+dump_sqlite() {
+  local db out name rc
+  for db in "${SQLITE_DATABASES[@]}"; do
+    # One flat name per database, because several services keep a db.sqlite3.
+    name=$(printf '%s' "${db#{{ frey.base_dir }}/appdata/}" | tr '/' '-')
+    # THE EXTENSION IS STRIPPED, AND THAT IS LOAD-BEARING.
+    #
+    # The exclude list keeps live databases out of the file backup with
+    # patterns like *.db and *.sqlite3. A dump that kept its original
+    # extension would match those patterns too - so restic would skip every
+    # dump, and the repository would contain no databases at all while every
+    # run reported success. Named .dump, nothing excludes them.
+    out="${STAGING}/sqlite-${name%.*}.dump"
+    dump_sqlite_one "${db}" "${out}"
+    rc=$?
+    case "${rc}" in
+      0) dump_written=$((dump_written + 1)) ;;
+      2) : ;;  # service not deployed; not a failure
+      *)
+        dump_failures=$((dump_failures + 1))
+        rm -f "${out}"
+        log "dump FAILED: ${db}"
+        ;;
+    esac
+  done
+}
+
+# Dump one Postgres database with pg_dumpall.
+#
+# pg_dumpall, not pg_dump: Immich's database carries vector extensions that a
+# restore has to recreate, and only a cluster-level dump does that. It also
+# carries the roles, without which the restored database has no owner.
+#
+# THE DUMP IS WRITTEN TO A FILE INSIDE THE CONTAINER AND THEN COPIED OUT.
+# It is never piped. A `docker exec ... pg_dumpall > file` truncates at around
+# four kilobytes often enough to matter on this Pi, and a truncated SQL dump
+# is still a valid-looking text file - it restores most of a schema and then
+# stops, which is the single worst way for a backup to fail.
+dump_postgres_one() {
+  local container="$1" user="$2" out="$3"
+  docker inspect --format '{% raw %}{{.State.Running}}{% endraw %}' "${container}" 2>/dev/null \
+    | grep -qx true || return 2
+  docker exec "${container}" rm -f /tmp/frey-dump.sql 2>/dev/null
+  if ! docker exec "${container}" \
+      pg_dumpall --username="${user}" --clean --if-exists --file=/tmp/frey-dump.sql 2>/dev/null; then
+    docker exec "${container}" rm -f /tmp/frey-dump.sql 2>/dev/null
+    return 1
+  fi
+  rm -f "${out}"
+  if ! docker cp "${container}:/tmp/frey-dump.sql" "${out}" >/dev/null 2>&1; then
+    docker exec "${container}" rm -f /tmp/frey-dump.sql 2>/dev/null
+    return 1
+  fi
+  docker exec "${container}" rm -f /tmp/frey-dump.sql 2>/dev/null
+  # pg_dumpall writes this as its last line. Its presence is the only cheap
+  # proof that the dump ran to completion rather than stopping half way.
+  if ! tail -n 5 "${out}" 2>/dev/null | grep -q 'PostgreSQL database .*dump complete'; then
+    log "dump INCOMPLETE: ${container} (no completion marker)"
+    rm -f "${out}"
+    return 1
+  fi
+  chmod 0600 "${out}"
+  return 0
+}
+
+dump_postgres() {
+  local entry container user out rc
+  for entry in "${POSTGRES_DATABASES[@]}"; do
+    read -r container user <<< "${entry}"
+    out="${STAGING}/postgres-${container}.sql"
+    dump_postgres_one "${container}" "${user}" "${out}"
+    rc=$?
+    case "${rc}" in
+      0) dump_written=$((dump_written + 1)) ;;
+      2) : ;;  # container not running; not a failure
+      *)
+        dump_failures=$((dump_failures + 1))
+        log "dump FAILED: ${container}"
+        ;;
+    esac
+  done
+}
+
+run_dump() {
+  if ! have sqlite3; then
+    log "sqlite3 missing - cannot dump SQLite databases"
+    dump_failures=$((dump_failures + 1))
+  else
+    dump_sqlite
+  fi
+  if have docker; then
+    dump_postgres
+  fi
+  chmod -R go-rwx "${STAGING}" 2>/dev/null
+  log "dumped ${dump_written} databases, ${dump_failures} failures"
+}
+
+# =============================================================================
+# AUDIT - the guard on the exclude/dump trade
+#
+# Walks the trees that are backed up, finds every file that looks like a
+# database, and reports the ones that are neither dumped nor explicitly
+# ignored. Those are the files that would be missing from a restore without
+# anything having gone wrong, which is the one failure this design can
+# introduce on its own.
+# =============================================================================
+audit_databases() {
+  local -a roots=()
+  local name path
+  for name in "${SETS[@]}"; do
+    while IFS= read -r path; do
+      [ -d "${path}" ] && roots+=("${path}")
+    done < <(set_paths "${name}")
+  done
+  # Emptiness is tested with ${roots[*]} and not ${#roots[@]} THROUGHOUT this
+  # script, and that is not a style choice: `${#` opens a Jinja comment, so an
+  # array length written the usual way makes this template fail to render with
+  # "Missing end of comment tag" - or worse, silently swallow everything up to
+  # the next #}. Keep it this way.
+  [ -n "${roots[*]:-}" ] || return 0
+
+  local missing=0 found
+  while IFS= read -r found; do
+    # Dumped?
+    local known=0 db
+    for db in "${SQLITE_DATABASES[@]}"; do
+      [ "${found}" = "${db}" ] && { known=1; break; }
+    done
+    [ "${known}" -eq 1 ] && continue
+    # Deliberately ignored?
+    local ignore
+    for ignore in "${IGNORED_DATABASES[@]}"; do
+      case "${found}" in *"${ignore}") known=1; break ;; esac
+    done
+    [ "${known}" -eq 1 ] && continue
+    missing=$((missing + 1))
+    log "AUDIT: ${found} is excluded from the file backup and is not dumped"
+  done < <(find "${roots[@]}" -xdev -type f \
+             \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) \
+             -size +0 2>/dev/null | sort)
+
+  undumped="${missing}"
+  [ "${missing}" -eq 0 ]
+}
+
+# =============================================================================
+# BACKUP
+# =============================================================================
+backup_sets_now() {
+  local name
+  local -a paths
+  for name in "${SETS[@]}"; do
+    paths=()
+    local path
+    while IFS= read -r path; do
+      [ -e "${path}" ] && paths+=("${path}")
+    done < <(set_paths "${name}")
+    if [ -z "${paths[*]:-}" ]; then
+      log "set ${name}: nothing to back up"
+      continue
+    fi
+    if restic backup --tag "${name}" --exclude-file "${EXCLUDE_FILE}" \
+        --exclude-caches --one-file-system \
+        "${paths[@]}" >/dev/null 2>&1; then
+      log "set ${name}: backed up"
+    else
+      backup_failures=$((backup_failures + 1))
+      log "set ${name}: BACKUP FAILED"
+    fi
+  done
+}
+
+# Retention, then a single prune.
+#
+# `restic forget --prune` would prune once per set, and pruning is the
+# expensive half - it rewrites pack files. Forgetting every set first and
+# pruning once at the end does the same work in a fraction of the IO.
+forget_and_prune() {
+  local name line
+  local -a policy
+  for name in "${SETS[@]}"; do
+    policy=()
+    while IFS= read -r line; do policy+=("${line}"); done < <(forget_policy "${name}")
+    if [ -z "${policy[*]:-}" ]; then
+      log "set ${name}: no retention policy, keeping every snapshot"
+      continue
+    fi
+    restic forget --tag "${name}" "${policy[@]}" >/dev/null 2>&1 \
+      || log "set ${name}: forget failed"
+  done
+  restic prune >/dev/null 2>&1 || log "prune failed"
+}
+
+# Structure every night; a small random slice of the actual data on one day a
+# week. Reading the whole repository back would take hours and most of the
+# drive's bandwidth, and a repository this size would never finish before the
+# next run started.
+run_verify() {
+  local -a args=()
+  if [ "$(date +%a)" = "${VERIFY_WEEKDAY}" ] && [ -n "${VERIFY_SUBSET}" ]; then
+    args+=(--read-data-subset="${VERIFY_SUBSET}")
+  fi
+  if restic check "${args[@]}" >/dev/null 2>&1; then
+    log "repository check passed ${args[*]:-(structure only)}"
+    return 0
+  fi
+  log "REPOSITORY CHECK FAILED"
+  return 1
+}
+
+# =============================================================================
+# METRICS
+#
+# Every timestamp here is ABSOLUTE, read back out of restic rather than
+# remembered by this script. That matters because a .prom file whose writer
+# has died does not go to zero, it FREEZES - and a frozen "seconds since last
+# backup" counts down towards healthy while nothing is being backed up at all.
+# A frozen snapshot timestamp just keeps getting older, which is the truth.
+# =============================================================================
+write_metrics() {
+  local check_state="$1"
+  local now repo_bytes free_bytes
+  now=$(date +%s)
+  repo_bytes=$(du -sb "${REPO}" 2>/dev/null | cut -f1)
+  free_bytes=$(df -B1 --output=avail "${REPO}" 2>/dev/null | tail -n1 | tr -d ' ')
+
+  {
+    echo "# HELP frey_backup_metrics_timestamp_seconds When this file was written."
+    echo "# TYPE frey_backup_metrics_timestamp_seconds gauge"
+    echo "frey_backup_metrics_timestamp_seconds ${now}"
+
+    echo "# HELP frey_backup_run_duration_seconds Duration of the last backup run."
+    echo "# TYPE frey_backup_run_duration_seconds gauge"
+    echo "frey_backup_run_duration_seconds $((now - run_started))"
+
+    echo "# HELP frey_backup_dump_failures Databases that could not be dumped."
+    echo "# TYPE frey_backup_dump_failures gauge"
+    echo "frey_backup_dump_failures ${dump_failures}"
+
+    echo "# HELP frey_backup_dumps_written Databases dumped successfully."
+    echo "# TYPE frey_backup_dumps_written gauge"
+    echo "frey_backup_dumps_written ${dump_written}"
+
+    echo "# HELP frey_backup_set_failures Backup sets that failed in the last run."
+    echo "# TYPE frey_backup_set_failures gauge"
+    echo "frey_backup_set_failures ${backup_failures}"
+
+    echo "# HELP frey_backup_undumped_databases Databases excluded from the file backup that no dump covers."
+    echo "# TYPE frey_backup_undumped_databases gauge"
+    echo "frey_backup_undumped_databases ${undumped}"
+
+    echo "# HELP frey_backup_check_success The last repository integrity check passed."
+    echo "# TYPE frey_backup_check_success gauge"
+    echo "frey_backup_check_success ${check_state}"
+
+    if [ -n "${repo_bytes:-}" ]; then
+      echo "# HELP frey_backup_repo_bytes Size of the local restic repository on disk."
+      echo "# TYPE frey_backup_repo_bytes gauge"
+      echo "frey_backup_repo_bytes ${repo_bytes}"
+    fi
+    if [ -n "${free_bytes:-}" ]; then
+      echo "# HELP frey_backup_repo_free_bytes Space left on the filesystem holding the repository."
+      echo "# TYPE frey_backup_repo_free_bytes gauge"
+      echo "frey_backup_repo_free_bytes ${free_bytes}"
+    fi
+
+    # Per-set snapshot facts, straight out of the repository.
+    restic snapshots --json 2>/dev/null | python3 -c '
+import datetime
+import json
+import sys
+
+try:
+    snapshots = json.load(sys.stdin)
+except (ValueError, OSError):
+    sys.exit(0)
+if not isinstance(snapshots, list):
+    sys.exit(0)
+
+def epoch(value):
+    # restic emits RFC3339 with nanoseconds, which fromisoformat only accepts
+    # from 3.11 - and the seconds field has to be trimmed to six digits first.
+    text = str(value)
+    if "." in text:
+        head, _, tail = text.partition(".")
+        digits = "".join(c for c in tail if c.isdigit())[:6]
+        zone = tail[len(digits):].lstrip("0123456789")
+        text = head + "." + digits + zone
+    try:
+        return datetime.datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+latest = {}
+counts = {}
+for snapshot in snapshots:
+    if not isinstance(snapshot, dict):
+        continue
+    for tag in snapshot.get("tags") or ["untagged"]:
+        counts[tag] = counts.get(tag, 0) + 1
+        when = epoch(snapshot.get("time"))
+        if when is not None and when > latest.get(tag, 0):
+            latest[tag] = when
+
+print("# HELP frey_backup_snapshots Snapshots in the repository, by set.")
+print("# TYPE frey_backup_snapshots gauge")
+for tag, count in sorted(counts.items()):
+    print("frey_backup_snapshots{set=\"%s\"} %d" % (tag, count))
+print("# HELP frey_backup_last_snapshot_timestamp_seconds Time of the newest snapshot, by set.")
+print("# TYPE frey_backup_last_snapshot_timestamp_seconds gauge")
+for tag, when in sorted(latest.items()):
+    print("frey_backup_last_snapshot_timestamp_seconds{set=\"%s\"} %d" % (tag, int(when)))
+'
+  } | emit
+}
+
+# =============================================================================
+# ACTIONS
+# =============================================================================
+run_all() {
+  ensure_repo || { write_metrics 0; return 1; }
+  run_dump
+  # Non-fatal: a newly added database should be loud, not a reason to skip
+  # backing up everything else.
+  audit_databases || true
+  backup_sets_now
+  # The dumps are plaintext copies of the user directory and of Authelia's
+  # second-factor secrets. They exist for as long as it takes restic to read
+  # them, and no longer. Only cleared when the backup actually succeeded, so a
+  # failed run leaves them to look at.
+  if [ "${backup_failures}" -eq 0 ]; then
+    find "${STAGING}" -mindepth 1 -maxdepth 1 -delete 2>/dev/null
+  fi
+  forget_and_prune
+  local check_state=1
+  run_verify || check_state=0
+  write_metrics "${check_state}"
+  [ "${backup_failures}" -eq 0 ] && [ "${dump_failures}" -eq 0 ] && [ "${check_state}" -eq 1 ]
+}
+
+# =============================================================================
+# RESTORE TEST
+#
+# The only check that proves anything. Every other signal in this module says
+# the backup RAN; this one says the backup can be read back.
+#
+# It restores one database dump out of the newest snapshot and runs SQLite's
+# own integrity check on the result, which exercises the whole chain at once:
+# the dump stage produced a real database, restic stored it, the exclude
+# patterns did not eat it, the password still opens the repository, and the
+# pack files are intact.
+#
+# The user directory is the canary because it is small and because it is the
+# one database whose loss cannot be worked around - without it nobody can log
+# in to anything.
+# =============================================================================
+restore_test() {
+  require_password || return 1
+  local db dump target restored verdict
+  for db in "${SQLITE_DATABASES[@]}"; do
+    [ -r "${db}" ] || continue
+    dump="sqlite-$(basename "$(printf '%s' "${db#{{ frey.base_dir }}/appdata/}" | tr '/' '-')" | sed 's/\.[^.]*$//').dump"
+    target=$(mktemp -d "${STATE_DIR}/restore-test-XXXXXX") || return 1
+    if restic restore latest --tag "${STAGING_SET}" \
+        --include "${STAGING}/${dump}" --target "${target}" >/dev/null 2>&1; then
+      restored="${target}${STAGING}/${dump}"
+      if [ -s "${restored}" ]; then
+        verdict=$(sqlite3 "${restored}" 'PRAGMA integrity_check;' 2>/dev/null | head -n1)
+        rm -rf "${target}"
+        if [ "${verdict}" = "ok" ]; then
+          echo "restore-test: ok (${dump})"
+          return 0
+        fi
+        echo "restore-test: FAILED - ${dump} restored but is not a valid database" >&2
+        return 1
+      fi
+      rm -rf "${target}"
+      echo "restore-test: FAILED - ${dump} is not in the latest snapshot" >&2
+      return 1
+    fi
+    rm -rf "${target}"
+    echo "restore-test: FAILED - could not restore ${dump} from the latest snapshot" >&2
+    return 1
+  done
+  echo "restore-test: SKIPPED - no database from the dump list is present" >&2
+  return 0
+}
+
+show_status() {
+  require_password || return 1
+  echo "repository:  ${REPO}"
+  echo "size:        $(du -sh "${REPO}" 2>/dev/null | cut -f1)"
+  echo "free:        $(df -h --output=avail "${REPO}" 2>/dev/null | tail -n1 | tr -d ' ')"
+  echo "sets:        ${SETS[*]}"
+  echo
+  restic snapshots --compact 2>&1 | tail -n 25
+  echo
+  restic stats --mode raw-data 2>&1 | tail -n 6
+}
+
+case "${1:-run}" in
+  run|dump|verify|init)
+    # A nightly run and a hand-run must never overlap: two restic processes
+    # writing one repository is what a lock exists to prevent, and restic's
+    # own lock would simply make the second one fail.
+    exec 9>"${STATE_DIR}/lock"
+    flock -x 9 || { log "another backup is running"; exit 75; }
+    ;;
+esac
+
+case "${1:-run}" in
+  run) run_all ;;
+  # Create the repository and report, without backing anything up. This is
+  # what a deploy runs: a wrong password then fails while someone is watching
+  # rather than silently at half past three in the morning.
+  # The "state:" line is what the deploy reads to decide whether it changed
+  # anything, so it is printed unconditionally and not through log(), which
+  # stays silent when stdout is not a terminal.
+  init)
+    ensure_repo || exit 1
+    [ "${repo_created}" -eq 1 ] && echo "state: created" || echo "state: present"
+    show_status
+    ;;
+  dump) require_password >/dev/null 2>&1; run_dump; write_metrics 1 ;;
+  audit) audit_databases ;;
+  verify) require_password || exit 1; run_verify ;;
+  status) show_status ;;
+  restore-test) restore_test ;;
+  metrics) write_metrics 1 ;;
+  *)
+    echo "usage: $(basename "$0") {run|init|dump|audit|verify|restore-test|status|metrics}" >&2
+    exit 64
+    ;;
+esac

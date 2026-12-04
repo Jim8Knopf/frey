@@ -1,0 +1,31 @@
+# Managed by Ansible role: backup. Do not edit on the Pi.
+[Unit]
+Description=Frey offsite backup - mirror the repository to Internxt
+Documentation=file://{{ backup.bin_dir }}/frey-backup-offsite
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{ backup.bin_dir }}/frey-backup-offsite push
+User=root
+
+# No timeout, for the same reason as the local backup: the first push is
+# roughly 110 GB over campground Wi-Fi, which is measured in days. rclone
+# resumes from whatever is already there, so a run cut short by the van
+# driving away costs nothing but the current file.
+TimeoutStartSec=0
+
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=512M
+
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths={{ backup.base_dir }} {{ backup.textfile_dir }} {{ backup.state_dir }} /etc/frey
+
+[Install]
+WantedBy=multi-user.target

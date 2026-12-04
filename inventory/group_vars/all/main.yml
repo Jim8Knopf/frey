@@ -75,6 +75,18 @@ frey:
       - wifi_portal
       - dashy
       - monitoring
+      # Dead last, after monitoring, and for one reason: blast radius. This is
+      # the only module that refuses to deploy when a secret is missing - the
+      # repository password cannot be generated, because a key that lives only
+      # on the Pi cannot decrypt the backup that exists because the Pi died.
+      # Anywhere earlier in this list, a vault that has not been filled in yet
+      # would abort the play and leave every later module unreconciled. Here,
+      # the failure costs only the backup.
+      #
+      # It has no deploy-time dependency on monitoring either way: the alert
+      # rules monitoring installs read metrics this module writes at RUN time,
+      # so the order between them is free.
+      - backup
     available:
       network_gateway:
         role: network_gateway
@@ -147,3 +159,7 @@ frey:
         role: wifi_portal
         tags:
           - wifi_portal
+      backup:
+        role: backup
+        tags:
+          - backup

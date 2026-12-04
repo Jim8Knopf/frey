@@ -1,0 +1,46 @@
+# Managed by Ansible role: backup. Do not edit on the Pi.
+[Unit]
+Description=Frey local backup - consistent dumps into an encrypted repository
+Documentation=file://{{ backup.bin_dir }}/frey-backup
+# Needs Docker for the Postgres dumps, but must not fail without it: backing
+# up the photo library and the SQLite half is still worth doing on a Pi whose
+# Docker is the thing that is broken.
+After=network.target docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart={{ backup.bin_dir }}/frey-backup run
+# Root: the dumps read databases owned by a dozen container users, and the
+# repository must not be readable by any of them.
+User=root
+
+# A backup of 100 GB of photos is slow by nature, and the first run has to read
+# all of it. No timeout, because killing it half way through the initial
+# snapshot just means starting over - restic resumes cleanly from a partial
+# run, but only if it is allowed to finish one eventually.
+TimeoutStartSec=0
+
+# The gateway and the transcoder are more important than finishing early. This
+# is the same reasoning as the metrics collector, turned up: restic saturates
+# both CPU and disk if you let it.
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+
+# Memory is the live constraint on this Pi - the language model holds about 6 GB
+# resident, and pushing it into swap is what makes everything else feel broken.
+# A ceiling here means a runaway restic is killed and retried tomorrow rather
+# than taking the van's services down with it.
+MemoryMax=1500M
+
+# Modest hardening. It reads most of /opt/frey and writes four places.
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths={{ backup.base_dir }} {{ backup.textfile_dir }} {{ backup.state_dir }}
+
+[Install]
+WantedBy=multi-user.target

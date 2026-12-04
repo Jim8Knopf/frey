@@ -1,0 +1,19 @@
+# Managed by Ansible role: backup. Do not edit on the Pi.
+[Unit]
+Description=Frey offsite backup timer
+Documentation=file://{{ backup.bin_dir }}/frey-backup-offsite
+
+[Timer]
+# Often, because almost every run does nothing: with no usable uplink the whole
+# run is one nmcli call and an exit. The point of the short interval is to
+# catch the uplink while it exists - the van's internet appears for an hour
+# outside a cafe and then goes away again, and a daily schedule would miss
+# most of those windows entirely.
+OnBootSec=5min
+OnUnitActiveSec={{ backup_schedule.offsite_interval }}
+RandomizedDelaySec={{ backup_schedule.offsite_randomized_delay }}
+AccuracySec=1m
+Unit={{ backup.units.offsite }}.service
+
+[Install]
+WantedBy=timers.target

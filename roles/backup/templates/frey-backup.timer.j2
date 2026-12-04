@@ -1,0 +1,18 @@
+# Managed by Ansible role: backup. Do not edit on the Pi.
+[Unit]
+Description=Frey local backup timer
+Documentation=file://{{ backup.bin_dir }}/frey-backup
+
+[Timer]
+OnCalendar=*-*-* {{ backup_schedule.local }}:00
+# The van's clock and the van's power are both unreliable, so a missed run must
+# be caught up rather than skipped. Persistent=true is what makes "the Pi was
+# off at 03:30" produce a backup at the next boot instead of a gap nobody
+# notices until the restore.
+Persistent=true
+RandomizedDelaySec={{ backup_schedule.local_randomized_delay }}
+AccuracySec=1m
+Unit={{ backup.units.local }}.service
+
+[Install]
+WantedBy=timers.target

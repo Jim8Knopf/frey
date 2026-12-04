@@ -63,6 +63,7 @@ Run from the repo root on a machine that can reach the Pi:
 scripts/monitoring-check.sh            # every target up, rules loaded, collectors fresh
 scripts/monitoring-check.sh --test     # prove a notification reaches the phone
 scripts/identity-check.sh              # assert SSO is actually enforcing
+scripts/backup-check.sh                # restores a database and proves it opens
 scripts/media-check-updates.sh         # pinned image versions vs upstream (needs internet)
 scripts/test-portal-logic.py           # captive-portal accept logic, offline
 scripts/test-media-dns-upstream.py     # media resolver upstream selection, offline
@@ -300,6 +301,46 @@ alerts. Three traps worth carrying forward:
   is the clean one that followed it. The whole eight-reset sequence above was
   sitting in `-b -2` the entire time, with journald now `storage: persistent`.
 
+### Backups
+
+Two stages, and the split is load-bearing: `restic` writes an encrypted
+repository to the NVMe nightly, and `rclone` mirrors that repository to
+Internxt whenever the uplink is usable. The local half needs no internet, so a
+backup always happens; the offsite half is what survives the van.
+
+Letting restic write straight to the cloud is the obvious simplification and it
+does not work here. Internxt's rclone backend reports **no hashes and cannot
+set modification times**, so rclone compares by size alone — which is wrong for
+arbitrary files and exactly right for a restic repository, whose files are
+immutable and content-addressed. restic *directly* onto Internxt fails even at
+`init`, because the backend is slow to expose a file it just accepted and
+restic reads back what it writes.
+
+**Half the state here is SQLite, and copying an open SQLite file is not a
+backup** — you get a torn file that restores as "database disk image is
+malformed" months later. So every database in `backup_databases` is dumped
+first (SQLite's online backup API, `pg_dumpall` for Immich and Jellystat) and
+the live files are excluded in favour of the dumps.
+
+That trade has one failure mode and it is silent: **a database excluded and
+never dumped is in no snapshot while every run reports success.**
+`frey-backup audit` walks the real filesystem for exactly that and alerts on
+it. The same shape bit the dump naming itself — a dump that keeps its `.db`
+extension matches the `*.db` exclude, so restic skips every dump and the
+repository holds *no databases at all*, cheerfully. Dumps are named `.dump`,
+and there is a test that fails if that changes.
+
+Two external constraints worth knowing before debugging anything:
+**rclone access to Internxt Drive is sold with the Ultimate plan only** (on a
+lower tier it authenticates and then refuses, with nothing in the error naming
+the subscription), and **Debian 13 ships rclone 1.60 while the `internxt`
+backend arrived in 1.73** — so the role installs a pinned upstream `.deb`, and
+the distribution package would fail with a generic config error instead.
+
+`scripts/backup-check.sh` is the real test: it restores a database out of the
+newest snapshot and runs SQLite's integrity check on it. Everything else only
+proves the backup *ran*. See `docs/BACKUP.md` and `roles/backup/README.md`.
+
 ## Secrets
 
 `inventory/group_vars/all/secrets.yml` is AES256 vault ciphertext and **is
@@ -343,6 +384,8 @@ A pure Jinja reference like `"{{ vault_x | default('') }}"` is fine.
 `docs/IDENTITY.md` SSO, the `hub` label, certificates ·
 `docs/MEDIA.md` · `docs/MONITORING.md` · `docs/SSH_ACCESS.md` the lockouts and the
 whitelist · `roles/security_baseline/README.md` · `docs/NVME_MIGRATION.md` ·
+`docs/BACKUP.md` the restore recipes, the Internxt plan constraint, and why
+`.vault_pass` is the real single point of failure ·
 `docs/ADDING_MODULES.md` Traefik label patterns and module contract ·
 `README.md` architecture · `docs/IMPROVEMENTS.md` roadmap ·
 `docs/LOCAL_AI_EVALUATION.md` the case for generalising and renaming

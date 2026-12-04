@@ -1,0 +1,14 @@
+# Managed by Ansible role: backup. Do not edit on the Pi.
+#
+# restic --exclude-file. One pattern per line; a leading / anchors the pattern
+# at the filesystem root, and ** matches any number of directories.
+#
+# Edit backup_excludes in inventory/group_vars/all/backup.yml, not this file.
+#
+# The live database files are here because they are dumped instead - see THE
+# DUMP STAGE in frey-backup. `frey-backup audit` reports any database that is
+# excluded by these patterns and covered by no dump, so this trade cannot
+# quietly lose a service's data.
+{% for pattern in backup_excludes %}
+{{ pattern }}
+{% endfor %}

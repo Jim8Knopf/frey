@@ -1,0 +1,203 @@
+{#
+  ============================================================================
+  BACKUP ALERT RULES - managed by Ansible role: monitoring
+  Do not edit on the Pi; changes are overwritten on the next deploy.
+  ============================================================================
+
+  Thresholds come from backup_alerting in
+  inventory/group_vars/all/backup.yml. Change a number there, not here.
+
+  THE SHAPE OF EVERY RULE HERE IS DELIBERATE.
+
+  A backup is the one subsystem whose failure is invisible by construction:
+  nothing stops working, no page 500s, no container goes unhealthy. You find
+  out when you try to restore, which is the worst possible moment. So these
+  alert on the ABSENCE of success rather than the presence of an error, and
+  they compare absolute snapshot timestamps rather than rates - a .prom file
+  whose writer has died freezes at its last value, and a frozen "seconds
+  since" counts back down towards healthy while nothing is being backed up.
+  A frozen timestamp just keeps getting older, which is the truth.
+
+  `go`/`og` stand in for Go template braces: Prometheus annotations are Go
+  templates and Jinja would otherwise eat them.
+#}
+{% set go = '{{' %}
+{% set og = '}}' %}
+{% set a = backup_alerting %}
+groups:
+
+  # ============================================================================
+  # THE LOCAL BACKUP
+  #
+  # This half needs no uplink, so there is no legitimate reason for it to be
+  # late. If it is late, it is broken.
+  # ============================================================================
+  - name: frey_backup
+    rules:
+
+      - alert: FreyBackupMissing
+        expr: >-
+          time() - max by (set) (frey_backup_last_snapshot_timestamp_seconds)
+          > {{ a.local_stale_hours * 3600 }}
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No backup of {{ go }} $labels.set {{ og }} for {{ go }} printf "%.0f" (div $value 3600) {{ og }}h'
+          description: >-
+            The local backup set {{ go }} $labels.set {{ og }} has no snapshot
+            newer than {{ a.local_stale_hours }} hours, so the nightly run has
+            failed at least twice. This needs no internet, so the uplink is
+            not the explanation.
+            Start with `sudo journalctl -u frey-backup -n 50` and
+            `sudo frey-backup status`. If the drive is full, the disk alerts
+            will be firing too; if restic cannot open the repository, the
+            password changed.
+
+      # The one case the rule above cannot see: no metric at all, because the
+      # collector has never run or its .prom file was removed. Absent data
+      # fires nothing by default, which is how a backup that was never set up
+      # looks exactly like a backup that is working.
+      - alert: FreyBackupUnmonitored
+        expr: absent(frey_backup_metrics_timestamp_seconds)
+        for: 2h
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The backup is reporting nothing at all'
+          description: >-
+            frey_backup_metrics_timestamp_seconds is absent, so either the
+            backup has never run or it is no longer writing to the textfile
+            directory. Either way nothing here can tell you whether the van's
+            data is being backed up.
+            Check `systemctl status frey-backup.timer` and that
+            {{ frey.metrics_textfile_dir }}/frey-backup.prom exists.
+
+      # A database that cannot be dumped is a database that is NOT in the
+      # backup, because the live file is excluded in favour of the dump. The
+      # backup still completes, and still looks healthy.
+      - alert: FreyBackupDumpFailing
+        expr: frey_backup_dump_failures > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ go }} $value {{ og }} database dump(s) failed'
+          description: >-
+            A dump failed, and the live database file is excluded from the
+            file-level backup in favour of that dump - so this data is in no
+            snapshot at all, while the backup reports success.
+            `sudo frey-backup dump` reproduces it and names the database.
+
+      # The guard on the exclude/dump trade. A database nobody dumps and
+      # nobody excluded on purpose is data silently missing from every
+      # snapshot.
+      - alert: FreyBackupUndumpedDatabase
+        expr: frey_backup_undumped_databases > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} database(s) excluded from backup and not dumped'
+          description: >-
+            A database matches the exclude patterns but no dump covers it,
+            which means it is in no snapshot. Usually a service added since
+            the dump list was last reviewed.
+            `sudo frey-backup audit` names the files. Fix by adding each one
+            to backup_databases.sqlite, or to backup_databases.ignored if it
+            genuinely does not need backing up.
+
+      - alert: FreyBackupSetFailing
+        expr: frey_backup_set_failures > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} backup set(s) failed in the last run'
+          description: >-
+            restic returned an error for at least one set. The other sets and
+            previous snapshots are unaffected.
+            `sudo journalctl -u frey-backup -n 50`.
+
+      # Repository corruption. Rare, and the one failure that can make every
+      # snapshot unusable at once, so it is never a warning.
+      - alert: FreyBackupRepositoryUnhealthy
+        expr: frey_backup_check_success == 0
+        for: 1h
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The backup repository failed its integrity check'
+          description: >-
+            `restic check` failed, so the repository's own structure is
+            damaged and some snapshots may not restore. Do not run prune -
+            it rewrites pack files and can turn a recoverable repository into
+            an unrecoverable one.
+            Run `sudo restic check --read-data` to find the extent, and
+            remember the offsite copy is a mirror of this one, so it carries
+            the same damage once the next push completes.
+
+  # ============================================================================
+  # THE OFFSITE COPY
+  #
+  # This half legitimately falls behind: the van is parked somewhere without
+  # internet for days at a time, and that is normal operation rather than a
+  # fault. So the thresholds are generous and the severities are low - these
+  # are here to catch "the push has been failing for a fortnight", not
+  # "we are off-grid".
+  # ============================================================================
+  - name: frey_backup_offsite
+    rules:
+
+      - alert: FreyBackupOffsiteStale
+        expr: >-
+          time() - frey_backup_offsite_last_success_timestamp_seconds
+          > {{ a.offsite_stale_hours * 3600 }}
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Offsite backup {{ go }} printf "%.0f" (div $value 86400) {{ og }} days behind'
+          description: >-
+            The repository has not been mirrored to the remote for over
+            {{ (a.offsite_stale_hours / 24) | round | int }} days. If the van
+            has had internet in that time, the push is broken rather than
+            waiting.
+            `sudo frey-backup-offsite status` shows the gate's verdict and the
+            remote quota; a `reason` of portal or none means it is correctly
+            waiting for a usable uplink.
+
+      # Never pushed at all. Distinguished from "behind" because the fix is
+      # different: this is almost always credentials or a plan that does not
+      # include rclone access.
+      - alert: FreyBackupNeverPushedOffsite
+        expr: >-
+          absent(frey_backup_offsite_last_success_timestamp_seconds)
+          and on() (frey_backup_offsite_metrics_timestamp_seconds > 0)
+        for: 24h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The offsite backup has never completed'
+          description: >-
+            The push has been attempted but has never succeeded, so every
+            backup is still on the one drive it exists to survive.
+            Check `sudo frey-backup-offsite status`. Note that rclone access
+            to Internxt Drive is sold with the Ultimate plan only - on a lower
+            tier it authenticates and then refuses, and the error does not
+            mention the subscription. See docs/BACKUP.md.
+
+      - alert: FreyBackupOffsiteQuotaLow
+        expr: >-
+          100 * frey_backup_offsite_quota_free_bytes
+          / frey_backup_offsite_quota_total_bytes < 10
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Offsite storage {{ go }} printf "%.1f" $value {{ og }}% free'
+          description: >-
+            The remote account is nearly full, and a mirror that cannot write
+            stops protecting anything new. The photos set is the one worth
+            shrinking: turn it off in backup_sets, or raise the plan.
+            `sudo frey-backup-offsite status` prints the current usage.
