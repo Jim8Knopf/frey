@@ -47,10 +47,14 @@
 #                          SocketException(11) under ConnectToTcpHostAsync,
 #                          which is EAI_AGAIN, and every indexer "fails" and
 #                          earns a 24h ban while the host resolves perfectly.
-#   an indexer is banned   never search while anything is already disabled: a
-#                          failed retry extends the ban instead of clearing it.
-#                          Wait for it to expire on its own.
-#   *arr indexer health    the app's own verdict, which outlives the outage.
+#   nothing usable left    searching with EVERY indexer in backoff returns no
+#                          results and stamps a fresh failure on each, which
+#                          escalates every ban. One flaky tracker is fine
+#                          though: a search skips an indexer Prowlarr has
+#                          disabled, so it cannot extend that ban.
+#   *arr says none work    IndexerSearchCheck/IndexerRssCheck only -- "some
+#                          indexers are down" is the normal state of a
+#                          public-tracker setup, not a reason to stop.
 #   queue saturated        adding work to a client that is already stalling is
 #                          what feeds the Cleanuparr reap loop below.
 #   backoff               a ban that appeared right after our own searches
@@ -76,6 +80,7 @@
 import json
 import os
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -100,6 +105,7 @@ MAX_STALLED_RATIO = {{ media_acquisition.backfill.max_stalled_ratio }}
 MAX_LOSS_PCT = {{ media_acquisition.backfill.max_packet_loss_pct }}
 MAX_RTT_MS = {{ media_acquisition.backfill.max_rtt_ms }}
 PROBE_TARGET = '{{ media_acquisition.backfill.probe_target }}'
+DNS_PROBE_DOMAIN = '{{ media_acquisition.uplink_gating.dns_probe_domain }}'
 BACKOFF_SECONDS = {{ media_acquisition.backfill.backoff_hours }} * 3600
 
 # name port api wanted_endpoint id_key command payload_key
@@ -215,56 +221,89 @@ def tunnel_is_healthy():
     return state == 'healthy'
 
 
-def indexer_hosts():
-    data = app_request('prowlarr', PROWLARR_PORT, PROWLARR_API, 'indexer')
-    if not isinstance(data, list):
-        return []
-    hosts = []
-    for entry in data:
-        url = entry.get('indexerUrls') or []
-        url = (url[0] if url else entry.get('baseUrl')) or ''
-        found = re.match(r'https?://([^/:]+)', url)
-        if found:
-            hosts.append(found.group(1))
-    return hosts
+def tunnel_dns_is_answering():
+    """Can the namespace resolve a name it has NOT already cached?
 
-
-def dns_works_in_the_tunnel(hosts):
-    """At least one indexer hostname must resolve from inside the namespace.
-
-    The download clients resolve through Gluetun's own resolver, never through
+    The clients resolve through Gluetun's own resolver, never through
     frey-media-dns, so the host resolving perfectly says nothing at all. When
-    this is broken every indexer fails and earns a 24h ban, which is the most
-    expensive way to discover it.
+    this is broken every indexer "fails" and earns an escalating ban, which is
+    the most expensive possible way to find out.
 
-    "At least one" rather than "all", deliberately: a single public tracker
-    whose domain has died must not block the backlog forever.
+    Two cheaper-looking probes were measured and both give false confidence:
+
+      Resolving a known hostname answers from CACHE long after the upstream
+      died. On 2026-12-05 `archive.org` resolved while every fresh name timed
+      out, and `getent hosts apibay.org` succeeded minutes after Prowlarr had
+      failed on exactly that name.
+
+      A reserved TLD is answered locally. `x.invalid` returned NXDOMAIN
+      instantly in the same window, without the resolver ever consulting its
+      upstream.
+
+    So the probe is a RANDOM label under a REAL domain: uncacheable, not
+    locally answerable, and therefore the same path a search takes. A working
+    resolver says NXDOMAIN (or returns an address if the domain wildcards); a
+    broken one times out. Both exit non-zero, so the verdict comes from the
+    output rather than the exit status.
     """
-    if not hosts:
+    probe = 'frey-dnsprobe-%d.%s' % (random.randrange(10 ** 9), DNS_PROBE_DOMAIN)
+    try:
+        done = subprocess.run(['docker', 'exec', VPN_CONTAINER, 'nslookup', probe, '127.0.0.1'],
+                              capture_output=True, text=True, timeout=60)
+    except (subprocess.SubprocessError, OSError):
         return False
-    for host in hosts[:4]:
-        try:
-            done = subprocess.run(['docker', 'exec', 'prowlarr', 'getent', 'hosts', host],
-                                  capture_output=True, timeout=30)
-        except (subprocess.SubprocessError, OSError):
-            continue
-        if done.returncode == 0 and done.stdout.strip():
-            return True
-    return False
+    output = (done.stdout or '') + (done.stderr or '')
+    if not output.strip():
+        return False
+    return not ('no servers could be reached' in output or 'connection timed out' in output)
 
 
-def banned_indexers():
+def banned_indexer_ids():
+    """The indexers Prowlarr currently has in backoff, or None if unknown."""
     data = app_request('prowlarr', PROWLARR_PORT, PROWLARR_API, 'indexerstatus')
     if not isinstance(data, list):
         return None
-    return [entry for entry in data if entry.get('disabledTill')]
+    return {entry.get('indexerId') for entry in data if entry.get('disabledTill')}
+
+
+def indexer_counts():
+    """(usable, total) enabled indexers, where usable means not in backoff.
+
+    Blocking on "any indexer is banned" was too strict, and the live system
+    proved it: Internet Archive alone kept failing DNS and earning short bans
+    while the other six were perfectly healthy, which would have held the
+    backlog shut indefinitely.
+
+    It is also unnecessary. A SEARCH does not retry an indexer Prowlarr has
+    disabled -- skipping it is exactly what disabledTill is for -- so a search
+    with one of seven banned cannot extend that ban. What must be refused is
+    searching when NOTHING is usable: that returns no results and stamps
+    fresh failures on everything.
+    """
+    enabled = app_request('prowlarr', PROWLARR_PORT, PROWLARR_API, 'indexer')
+    if not isinstance(enabled, list):
+        return None
+    banned = banned_indexer_ids()
+    if banned is None:
+        return None
+    ids = {entry.get('id') for entry in enabled if entry.get('enable')}
+    return (len(ids - banned), len(ids))
+
+
+# Only these two mean "nothing can search at all". IndexerStatusCheck and
+# IndexerLongTermStatusCheck mean SOME indexer is down, which is the normal
+# state of a public-tracker setup -- measured on this system, Radarr was
+# reporting IndexerLongTermStatusCheck for one tracker while six others
+# worked, and treating that as a blocker would never let the backlog drain.
+FATAL_HEALTH_SOURCES = ('IndexerSearchCheck', 'IndexerRssCheck')
 
 
 def indexer_health_complaints(service):
     data = app_request(service['name'], service['port'], service['api'], 'health')
     if not isinstance(data, list):
         return None
-    return [item for item in data if str(item.get('source', '')).startswith('Indexer')]
+    return [item for item in data
+            if str(item.get('source', '')) in FATAL_HEALTH_SOURCES]
 
 
 def queue_pressure(service):
@@ -473,15 +512,15 @@ def gate(state, now):
         return 'quality'
     if not tunnel_is_healthy():
         return 'tunnel'
-    hosts = indexer_hosts()
-    if not dns_works_in_the_tunnel(hosts):
+    if not tunnel_dns_is_answering():
         return 'dns'
-    banned = banned_indexers()
-    if banned is None:
+    counts = indexer_counts()
+    if counts is None:
         return 'error'
-    if banned:
-        # Never retry into an existing ban: a failed attempt re-stamps
-        # disabledTill at another full 24h. Waiting is strictly faster.
+    usable, total = counts
+    if total and not usable:
+        # Every indexer is in backoff. Searching now returns nothing and
+        # stamps a fresh failure on each, which escalates every ban.
         return 'indexer-banned'
     return None
 
@@ -493,6 +532,9 @@ def run(apply_changes=True):
 
     totals = {'wanted': 0, 'not_queued': 0}
     reason = gate(state, now)
+    # Snapshot before searching: what matters afterwards is whether OUR
+    # searches banned something new, not whether anything is banned at all.
+    before_banned = banned_indexer_ids() or set()
 
     per_service = []
     seen_keys = set()
@@ -553,8 +595,8 @@ def run(apply_changes=True):
         # gate judged the link wrong, so stop trying for a while rather than
         # extending every disabledTill by another day.
         if apply_changes and searched:
-            after = banned_indexers()
-            if after:
+            after = banned_indexer_ids()
+            if after is not None and after - before_banned:
                 state['failures'] = state.get('failures', 0) + 1
                 state['backoff_until'] = now + BACKOFF_SECONDS * min(state['failures'], 4)
                 log('indexers went down right after searching; backing off for %d h'
@@ -590,8 +632,11 @@ def status():
     if quality:
         print('uplink                : %.0f%% loss, %s ms avg'
               % (quality[0], '%.0f' % quality[1] if quality[1] else '?'))
-    banned = banned_indexers()
-    print('indexers banned       : %s' % ('unknown' if banned is None else len(banned)))
+    counts = indexer_counts()
+    if counts is None:
+        print('indexers              : unknown')
+    else:
+        print('indexers usable       : %d of %d' % counts)
 
 
 if __name__ == '__main__':

@@ -46,8 +46,9 @@ class BackfillTest(unittest.TestCase):
 
         # Default world: healthy everything, a small backlog, empty queue.
         self.respond("prowlarr", "indexer", [
-            {"indexerUrls": ["https://indexer-one.test/"]},
-            {"indexerUrls": ["https://indexer-two.test/"]}])
+            {"id": 1, "enable": True, "indexerUrls": ["https://one.test/"]},
+            {"id": 2, "enable": True, "indexerUrls": ["https://two.test/"]},
+            {"id": 3, "enable": True, "indexerUrls": ["https://three.test/"]}])
         self.respond("prowlarr", "indexerstatus", [])
         for s in SERVICES:
             self.respond(s["name"], "health", [])
@@ -73,7 +74,8 @@ class BackfillTest(unittest.TestCase):
             frey={"base_dir": str(self.root / "frey")},
             network_gateway={"upstream": {"interface": "wlan1"}},
             media_acquisition={"vpn": {"container_name": "gluetun"},
-                               "services": svc, "backfill": self.cfg})
+                               "services": svc, "backfill": self.cfg,
+                               "uplink_gating": {"dns_probe_domain": "cloudflare.com"}})
         self.script = self.root / "frey-media-backfill"
         self.script.write_text(rendered)
         self.script.chmod(0o755)
@@ -187,14 +189,32 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "quality")
 
-    def test_a_banned_indexer_blocks_every_search(self):
-        """Retrying into an existing ban re-stamps disabledTill at another
-        full 24h, so waiting is strictly faster than trying."""
-        self.respond("prowlarr", "indexerstatus",
-                     [{"indexerId": 1, "disabledTill": "2026-12-05T09:44:50Z"}])
+    def test_every_indexer_banned_blocks_every_search(self):
+        """With nothing usable a search returns no results and stamps a fresh
+        failure on each indexer, escalating every ban."""
+        self.respond("prowlarr", "indexerstatus", [
+            {"indexerId": 1, "disabledTill": "2026-12-06T09:44:50Z"},
+            {"indexerId": 2, "disabledTill": "2026-12-06T09:44:50Z"},
+            {"indexerId": 3, "disabledTill": "2026-12-06T09:44:50Z"}])
         self.run_backfill()
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "indexer-banned")
+
+    def test_one_flaky_indexer_does_not_block_the_backlog(self):
+        """Measured on the live system: Internet Archive alone kept failing
+        DNS and earning short bans while six others were healthy. A search
+        does not retry a disabled indexer -- that is what disabledTill is for
+        -- so blocking on "any ban" would hold the backlog shut for nothing.
+        """
+        self.respond("prowlarr", "indexerstatus",
+                     [{"indexerId": 1, "disabledTill": "2026-12-06T09:44:50Z"}])
+        self.run_backfill()
+        self.assertEqual(len(self.searched_ids()), 3)
+        # And that standing ban must not be read afterwards as "our searches
+        # broke something", or one flaky tracker would keep it in backoff.
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["failures"], 0)
+        self.assertEqual(state["backoff_until"], 0)
 
     def test_a_captive_portal_blocks_every_search(self):
         """"portal" looks online and resolves nothing useful."""
@@ -219,11 +239,44 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
     def test_broken_dns_in_the_tunnel_blocks_every_search(self):
         """The clients resolve through Gluetun, not frey-media-dns, so the
         host resolving perfectly says nothing. When this breaks, .NET raises
-        SocketException(11) and every indexer earns a 24h ban."""
+        SocketException(11) and every indexer earns an escalating ban."""
         self.dns.write_text("1")
         self.run_backfill()
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "dns")
+
+    def test_a_silent_resolver_blocks_every_search(self):
+        """No output at all is not a healthy resolver either."""
+        self.dns.write_text("empty")
+        self.run_backfill()
+        self.assertEqual(self.searches(), [])
+        self.assertEqual(self.blocked_reason(), "dns")
+
+    def test_nxdomain_counts_as_a_working_resolver(self):
+        """Real nslookup exits non-zero for NXDOMAIN, so a verdict read from
+        the exit status would call a perfectly healthy resolver broken."""
+        self.dns.write_text("0")
+        self.run_backfill()
+        self.assertEqual(len(self.searched_ids()), 3)
+
+    def test_the_dns_probe_cannot_be_answered_from_cache(self):
+        """The whole point of the probe, and the two ways of getting it wrong.
+
+        Measured 2026-12-05: `archive.org` resolved from cache while every
+        fresh name timed out, and `x.invalid` returned NXDOMAIN locally
+        without the resolver ever consulting its upstream. Only a random label
+        under a real domain exercises the path a search actually takes.
+        """
+        self.run_backfill()
+        self.run_backfill()
+        probes = (self.fixtures / "dnsprobes").read_text().split()
+        self.assertGreaterEqual(len(probes), 2)
+        for name in probes:
+            self.assertTrue(name.startswith("frey-dnsprobe-"), name)
+            self.assertTrue(name.endswith(".cloudflare.com"), name)
+            self.assertNotIn(".invalid", name)
+        # A fresh label every run, or the second query answers from cache.
+        self.assertNotEqual(probes[0], probes[1])
 
     def test_an_unhealthy_tunnel_blocks_every_search(self):
         self.health.write_text("unhealthy")
@@ -231,11 +284,23 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "tunnel")
 
-    def test_an_arr_complaining_about_indexers_blocks_its_search(self):
-        self.respond("sonarr", "health", [{"source": "IndexerStatusCheck"}])
+    def test_an_arr_reporting_nothing_can_search_blocks(self):
+        """IndexerSearchCheck means every capable indexer is unusable."""
+        self.respond("sonarr", "health", [{"source": "IndexerSearchCheck"}])
         self.run_backfill()
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "indexer-health")
+
+    def test_some_indexers_down_does_not_block(self):
+        """The normal state of a public-tracker setup. Radarr was reporting
+        IndexerLongTermStatusCheck for one tracker while six others worked;
+        treating that as a blocker would never let the backlog drain."""
+        self.respond("sonarr", "health", [
+            {"source": "IndexerLongTermStatusCheck"},
+            {"source": "IndexerStatusCheck"},
+            {"source": "UpdateCheck"}])
+        self.run_backfill()
+        self.assertEqual(len(self.searched_ids()), 3)
 
     def test_a_saturated_queue_blocks_every_search(self):
         """Piling work onto a struggling client turns downloads into
@@ -398,13 +463,20 @@ if args[0] == "exec":
             rest = args[i:]
             break
     service = rest[0]
-    if len(rest) > 1 and rest[1] == "getent":
-        rc = int(open(DNS).read().strip())
-        if rc == 0:
-            # A real getent prints the address; the caller requires output as
-            # well as a clean exit, because an empty success is not a resolve.
-            print("198.51.100.7 %%s" %% rest[-1])
-        sys.exit(rc)
+    if len(rest) > 1 and rest[1] == "nslookup":
+        with open(os.path.join(FX, "dnsprobes"), "a") as fh:
+            fh.write(rest[2] + "\n")
+        mode = open(DNS).read().strip()
+        if mode == "0":
+            # A resolver that completed the query. Real nslookup still exits
+            # non-zero for NXDOMAIN, which is why the caller must read the
+            # OUTPUT and not the exit status.
+            print("** server can't find %%s: NXDOMAIN" %% rest[2])
+        elif mode == "empty":
+            pass
+        else:
+            print(";; connection timed out; no servers could be reached")
+        sys.exit(1)
     endpoint = env.get("REQ_ENDPOINT", "")
     base = endpoint.split("?", 1)[0]
     if env.get("REQ_METHOD") == "POST":

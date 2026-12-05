@@ -33,6 +33,8 @@ STATE_DIR=/run/frey-media-gate
 OFFLINE_STAMP="${STATE_DIR}/offline-since"
 COOKIE_JAR="${STATE_DIR}/qbt-cookies"
 INDEXER_RETRY_SECONDS=1800
+VPN_CONTAINER="{{ media_acquisition.vpn.container_name }}"
+DNS_PROBE_DOMAIN="{{ media_acquisition.uplink_gating.dns_probe_domain }}"
 
 # Credentials live in a root-only environment file, never in this script.
 # shellcheck disable=SC1091
@@ -231,8 +233,66 @@ except (OSError, subprocess.SubprocessError, ValueError):
 PY
 }
 
+# -----------------------------------------------------------------------------
+# Can the VPN namespace resolve a name it has not already cached?
+#
+# This exists because revalidating an indexer while DNS is down does not just
+# fail -- it ESCALATES every ban. Prowlarr's backoff is not a flat 24h, it
+# grows per consecutive failure. Measured 2026-12-05T07:30Z: five indexers had
+# all failed at 07:24:3x, one minute after this very function revalidated, and
+# their disabledTill were spread across +15min, +3h, +6h, +24h and +24h. The
+# cause was in `docker logs prowlarr` -- SocketException(..., 11) on
+# apibay.org, which is EAI_AGAIN, i.e. DNS, not the indexers. The resolver
+# recovered minutes later and the escalated bans stayed. So a retry on a bad
+# resolver is strictly worse than not retrying at all.
+#
+# Getting the probe right took three attempts, and the two wrong ones are the
+# instructive part:
+#
+#   `getent hosts <indexer>` is useless: it answers from cache long after the
+#   upstream has died. All seven indexer hostnames resolved fine while
+#   Prowlarr was failing on apibay.org, because the Cardigann definitions call
+#   different hostnames than the site baseUrl.
+#
+#   A reserved TLD is useless too: `nslookup x.invalid` returned NXDOMAIN
+#   instantly while every real name timed out, because the resolver answers
+#   reserved names itself without ever consulting the upstream.
+#
+# What works is a RANDOM label under a REAL domain. That cannot be cached and
+# cannot be answered locally, so it exercises the exact path a search needs.
+# A working resolver replies NXDOMAIN (or an address, if the domain wildcards);
+# a broken one times out. Note both exit non-zero, which is why the verdict is
+# read from the output and not from the exit status.
+# -----------------------------------------------------------------------------
+
+tunnel_dns_is_answering() {
+{% if media_vpn.enabled | bool %}
+  local probe output
+  probe="frey-dnsprobe-${RANDOM}${RANDOM}.${DNS_PROBE_DOMAIN}"
+  output=$(docker exec "${VPN_CONTAINER}" nslookup "${probe}" 127.0.0.1 2>&1)
+  case "${output}" in
+    '') return 1 ;;
+    *'no servers could be reached'*) return 1 ;;
+    *'connection timed out'*) return 1 ;;
+  esac
+  return 0
+{% else %}
+  # No tunnel: the apps resolve the same way the host does, and the host
+  # having DNS is already implied by the uplink being usable.
+  return 0
+{% endif %}
+}
+
 refresh_indexer_health() {
   local entry service port api_version health now last status
+  # Deliberately before the per-service loop, and deliberately without
+  # touching the -last-test stamps: this is not a failed test, it is a test
+  # not attempted, so the next run retries the moment DNS is back rather than
+  # waiting out INDEXER_RETRY_SECONDS.
+  if ! tunnel_dns_is_answering; then
+    log "DNS in the VPN namespace is not resolving; skipping indexer revalidation (a failed test escalates every ban)"
+    return 0
+  fi
   for entry in "${INDEXER_TEST_SERVICES[@]}"; do
     read -r service port api_version <<< "${entry}"
     health=$(servarr_request "${service}" "${port}" "${api_version}" GET health) || {

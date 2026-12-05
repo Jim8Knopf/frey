@@ -204,6 +204,13 @@ media_acquisition:
 
   uplink_gating:
     mode: pause
+    # Probed with a RANDOM label under this domain to decide whether the VPN
+    # namespace can resolve anything it has not already cached -- see
+    # tunnel_dns_is_answering() in frey-media-gate.sh.j2 for why a cached
+    # name and a reserved TLD both give false confidence. Only ever queried
+    # for names that cannot exist, one query per gate run, and always from
+    # inside the tunnel so no venue resolver ever sees it.
+    dns_probe_domain: cloudflare.com
     grace_seconds: 300
     metered_down_limit_kib: 256
     metered_up_limit_kib: 64

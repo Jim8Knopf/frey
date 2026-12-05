@@ -264,13 +264,26 @@ backlog never shrinks on its own: RSS Sync only shows what indexers publish
 *now*. `frey-media-backfill` drains it, three items every 30 minutes, and
 `frey-media-backfill status` names the gate that is shut. **Never "just search
 everything missing"** — Prowlarr stamps `disabledTill` at failure+24h and every
-failed retry resets the full day, so one search on a lossy link banned all
-seven indexers on 2026-12-04. That is why nine gates (uplink, metered,
+failed retry resets the full day — and **escalates** it (+15min, +3h, +6h,
++24h, +24h across five indexers on 2026-12-05), so one search on a lossy link
+banned all seven on 2026-12-04. That is why nine gates (uplink, metered,
 loss/RTT, tunnel, DNS *inside the tunnel*, existing bans, *arr indexer health,
 queue saturation, backoff) sit in front of it and a skipped run is the normal
 outcome. It also releases old blocklist entries, because Cleanuparr's reap loop
 otherwise exhausts every candidate release for an episode and it can never be
 grabbed again.
+
+**Before testing an indexer, prove the tunnel's resolver answers.** Both
+`frey-media-backfill` and `frey-media-gate`'s revalidation do, via
+`tunnel_dns_is_answering()`, because revalidating into a dead resolver is what
+escalated those bans — and the resolver is intermittent. The probe must be a
+**random label under a real domain** (`frey-dnsprobe-<rand>.cloudflare.com`):
+a known hostname answers from **cache** long after the upstream died
+(`archive.org` resolved while every fresh name timed out, and
+`getent hosts apibay.org` succeeded minutes after Prowlarr failed on that very
+name), and a reserved TLD like `.invalid` is answered **locally** without ever
+consulting the upstream. Read the **output**, not the exit status — `nslookup`
+exits non-zero for NXDOMAIN as well as for a timeout.
 
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
 competes with the gateway for CPU, so quality profiles chase direct play

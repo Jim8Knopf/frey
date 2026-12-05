@@ -736,9 +736,9 @@ correct outcome:
 | `metered` | someone's phone hotspot. Only an explicit `yes` counts — NetworkManager guesses `yes (guessed)` for almost every public network |
 | `quality` | **the one the ban needed and did not have.** Loss and RTT measured on the uplink interface; `full` plus a 204 told us nothing while the link sat at 33% loss and 690 ms |
 | `tunnel` | searches leave through the VPN; no tunnel, no search |
-| `dns` | the clients resolve through Gluetun, **not** `frey-media-dns`, so the host resolving perfectly says nothing. When this breaks, .NET raises `SocketException(11)` under `ConnectToTcpHostAsync` — EAI_AGAIN — and every indexer "fails" into a 24h ban |
-| `indexer-banned` | **never retry into an existing ban.** A failed attempt re-stamps `disabledTill` at another full day, so waiting is strictly faster than trying |
-| `indexer-health` | the app's own verdict, which outlives the outage |
+| `dns` | the clients resolve through Gluetun, **not** `frey-media-dns`, so the host resolving perfectly says nothing. When this breaks, .NET raises `SocketException(11)` under `ConnectToTcpHostAsync` — EAI_AGAIN — and every indexer "fails" into an escalating ban. Probed as described [below](#proving-dns-works-inside-the-tunnel) |
+| `indexer-banned` | only when **nothing** is usable. Searching with every indexer in backoff returns no results and stamps a fresh failure on each, escalating every ban. One flaky tracker does **not** block: a search skips an indexer Prowlarr has disabled, so it cannot extend that ban — and blocking on "any ban" was measured holding the backlog shut while six of seven indexers were healthy |
+| `indexer-health` | `IndexerSearchCheck` / `IndexerRssCheck` only — those mean every capable indexer is unusable. `IndexerStatusCheck` and `IndexerLongTermStatusCheck` mean *some* are down, which is the normal state of a public-tracker setup |
 | `queue-full` | piling work onto a client that is already stalling turns downloads into Cleanuparr reaps, and reaps into an exhausted blocklist |
 | `backoff` | a ban appearing right after our own searches means the gate judged the link wrong. Back off 6h, doubling to 24h |
 
@@ -768,6 +768,54 @@ items are still wanted — that is a gate stuck shut, not a gate doing its job.
 Tuning lives in `media_acquisition.backfill`. If indexers ever start getting
 banned, `max_items_per_run` and `interval` are the first two things to move,
 not the quality thresholds.
+
+### Proving DNS works inside the tunnel
+
+Two things ask this question — `frey-media-backfill` before it searches, and
+`frey-media-gate` before it revalidates indexers — and both get it from
+`tunnel_dns_is_answering()`, because getting it wrong is expensive in a
+specific way.
+
+**Prowlarr's backoff escalates.** It is not a flat 24 hours: each consecutive
+failure pushes `disabledTill` further out. Measured 2026-12-05T07:30Z, five
+indexers had all failed at 07:24:3x — one minute after `frey-media-gate`
+revalidated them — and their bans were spread across **+15 min, +3 h, +6 h,
++24 h and +24 h**. `docker logs prowlarr` gave the cause as
+`SocketException(…, 11)` on `apibay.org`: EAI_AGAIN, DNS, not the indexers.
+The resolver recovered minutes later and the escalated bans stayed. So the
+30-minute revalidation was a **ban amplifier** on an intermittent resolver,
+and the backlog could not drain even once the link was fine.
+
+The fix is simply not to test when the resolver cannot answer. The hard part
+was finding a probe that tells the truth, and the two obvious ones both lie:
+
+- **A known hostname answers from cache** long after the upstream died.
+  `archive.org` resolved while every fresh name timed out, and
+  `getent hosts apibay.org` succeeded minutes after Prowlarr had failed on
+  precisely that name. This is why the original check — "at least one indexer
+  hostname resolves" — passed while searching was impossible: all seven site
+  `baseUrl` hosts were cached, and the Cardigann definitions call *different*
+  hostnames (`apibay.org`, `movies-api.accel.li`).
+- **A reserved TLD is answered locally.** `nslookup x.invalid` returned
+  NXDOMAIN instantly in the same window, because the resolver handles reserved
+  names itself without ever consulting its upstream.
+
+What works is a **random label under a real domain** —
+`frey-dnsprobe-<random>.cloudflare.com`. It cannot be cached and cannot be
+answered locally, so it exercises exactly the path a search needs. A working
+resolver replies NXDOMAIN, or an address if the domain wildcards; a broken one
+times out.
+
+**Read the output, never the exit status.** Real `nslookup` exits non-zero for
+NXDOMAIN *and* for a timeout, so an exit-status verdict calls a perfectly
+healthy resolver broken. The only names queried are ones that cannot exist,
+one per run, and always from inside the tunnel — no venue resolver ever sees
+them. `media_acquisition.uplink_gating.dns_probe_domain` changes the domain.
+
+A skipped revalidation deliberately does **not** start the per-service
+cooldown: it is a test not attempted rather than a failed one, so the next gate
+run retries the moment DNS returns instead of waiting out
+`INDEXER_RETRY_SECONDS`.
 
 ## Download Speed
 

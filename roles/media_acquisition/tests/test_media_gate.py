@@ -20,6 +20,11 @@ class MediaGateRecoveryTest(unittest.TestCase):
         self.connectivity = root / "connectivity"
         self.metered = root / "metered"
         self.metered.write_text("no")
+        # The VPN namespace resolver, as tunnel_dns_is_answering() sees it.
+        # Healthy by default; "broken" makes it time out.
+        self.tunnel_dns = root / "tunnel_dns"
+        self.tunnel_dns.write_text("ok")
+        self.dns_probes = root / "dns_probes"
         self.docker_calls = root / "docker_calls"
         self.connectivity.write_text("full")
         self.valid.write_text("false")
@@ -32,6 +37,14 @@ class MediaGateRecoveryTest(unittest.TestCase):
             "curl": "#!/bin/sh\nexit 1\n",
             "docker": f'''#!/bin/sh
 case "$*" in
+  *nslookup*)
+    for word in "$@"; do case "$word" in frey-dnsprobe-*) echo "$word" >> "{self.dns_probes}" ;; esac; done
+    if [ "$(cat "{self.tunnel_dns}")" = ok ]; then
+      echo "** server can't find probe: NXDOMAIN"
+    else
+      echo ";; connection timed out; no servers could be reached"
+    fi
+    exit 1 ;;
   inspect*) printf true ;;
   stop*|start*) echo "$*" >> "{self.docker_calls}" ;;
   *API_ENDPOINT=health*) printf '%s' '[{{"source":"IndexerSearchCheck"}}]' ;;
@@ -61,8 +74,11 @@ esac
             "frey-media-gate.sh.j2"
         ).render(
             media_acquisition={"uplink_gating": {"mode": "pause", "grace_seconds": 300,
-                               "metered_down_limit_kib": 256, "metered_up_limit_kib": 64},
+                               "metered_down_limit_kib": 256, "metered_up_limit_kib": 64,
+                               "dns_probe_domain": "cloudflare.com"},
+                               "vpn": {"container_name": "gluetun"},
                                "services": services},
+            media_vpn={"enabled": True},
             network_gateway={"upstream": {"interface": "wlan1"}},
             frey={"service_address": "127.0.0.1", "local_domain": "frey"},
         ).replace("STATE_DIR=/run/frey-media-gate", f"STATE_DIR={self.state}")
@@ -91,6 +107,46 @@ esac
         self.assertTrue((self.state / "prowlarr-validated").exists())
         self.assertTrue((self.state / "lidarr-validated").exists())
         self.assertEqual(len(self.calls.read_text().splitlines()), 12)
+
+    def test_broken_tunnel_dns_skips_indexer_revalidation(self):
+        """The 2026-12-05 ban amplifier.
+
+        Prowlarr's backoff escalates per consecutive failure, so revalidating
+        into a dead resolver does not merely fail -- it pushes every
+        disabledTill further out. Five indexers that had all failed one minute
+        after this function ran were spread across +15min, +3h, +6h, +24h and
+        +24h, and the cause was EAI_AGAIN on an indexer API hostname, not the
+        indexers. Not testing is strictly better than testing here.
+        """
+        self.tunnel_dns.write_text("broken")
+        self.apply()
+        self.assertFalse(self.calls.exists(), "no indexer may be tested")
+        # And no validated marker is invented either.
+        self.assertFalse((self.state / "prowlarr-validated").exists())
+
+    def test_a_skipped_revalidation_retries_as_soon_as_dns_returns(self):
+        """It is a test NOT ATTEMPTED, not a failed one, so the per-service
+        cooldown must not be started -- otherwise a momentary resolver blip
+        would cost a full INDEXER_RETRY_SECONDS of not searching."""
+        self.tunnel_dns.write_text("broken")
+        self.apply()
+        self.assertFalse((self.state / "prowlarr-last-test").exists())
+        self.tunnel_dns.write_text("ok")
+        self.apply()
+        self.assertTrue(self.calls.exists())
+        self.assertEqual(len(self.calls.read_text().splitlines()), 6)
+
+    def test_the_dns_probe_is_uncacheable(self):
+        """A known hostname answers from cache long after the upstream died,
+        and a reserved TLD is answered locally without consulting it at all.
+        Both were measured giving false confidence on 2026-12-05."""
+        self.apply()
+        probes = self.dns_probes.read_text().split()
+        self.assertTrue(probes)
+        for name in probes:
+            self.assertTrue(name.startswith("frey-dnsprobe-"), name)
+            self.assertTrue(name.endswith(".cloudflare.com"), name)
+            self.assertNotIn(".invalid", name)
 
     def test_metered_soulseek_is_stopped_and_resumed(self):
         self.metered.write_text("yes")
