@@ -140,6 +140,68 @@ media_acquisition:
     # this guard could do harm.
     lock_file: /run/frey-riseup-renew.lock
 
+  # ---------------------------------------------------------------------------
+  # BACKFILL
+  #
+  # Nothing in any *arr ever searches the back catalogue: RSS Sync only shows
+  # what indexers publish now, so an episode that aired in 2008 is never
+  # surfaced. Measured 2026-12-04, that left 451 monitored episodes missing
+  # with 323 of them not even in the download client, and 65 of those
+  # (all of Merlin) had never been searched once.
+  #
+  # The danger is the cure, not the disease. Prowlarr stamps `disabledTill` at
+  # failure + 24h and EVERY FAILED RETRY RESETS THE FULL 24 HOURS, so a bulk
+  # search on a weak link locks every indexer out for a day and keeps
+  # extending it -- which is exactly what one accidental search did on
+  # 2026-12-04. These defaults are therefore deliberately slow, and
+  # frey-media-backfill refuses to search at all unless the uplink, the
+  # tunnel, DNS inside the tunnel, every indexer and the download queue all
+  # look healthy. See its header for the full list of gates.
+  # ---------------------------------------------------------------------------
+  backfill:
+    enabled: true
+    state_dir: /var/lib/frey-media-backfill
+    # Half-hourly, three items a run: ~144 searches a day, which clears a
+    # 450-item backlog in about three days and is far below anything an
+    # indexer would notice. Raising either is the first thing to reconsider
+    # if indexers start getting banned.
+    interval: 30min
+    max_items_per_run: 3
+    # How long before the same item is searched again. A week: long enough
+    # that a whole backlog cycles first, so nothing is retried while anything
+    # else has never been tried at all.
+    research_after_hours: 168
+    # Stop adding work when the client already has this much in flight, or
+    # when too much of it is stalling. Piling searches onto a saturated
+    # client is what turns downloads into Cleanuparr reaps, and reaps into an
+    # exhausted blocklist that can never be grabbed again.
+    max_queue_items: 60
+    max_stalled_ratio: 0.5
+    # Release old blocklisted releases a few at a time so exhausted episodes
+    # get another chance. They were stall victims, not bad releases.
+    max_blocklist_releases_per_run: 2
+    blocklist_min_age_hours: 24
+    # The gate that the 2026-12-04 ban needed and did not have: the link
+    # measured `full` and answered generate_204 while sitting at 33% loss and
+    # 690ms. A reachable link is not a usable one.
+    max_packet_loss_pct: 10
+    max_rtt_ms: 400
+    probe_target: 1.1.1.1
+    # Doubling backoff, capped at 4x, if indexers go down right after our own
+    # searches -- that means the gate judged the link wrong.
+    backoff_hours: 6
+    # Which apps to backfill, and the command each one takes.
+    services:
+      - name: sonarr
+        command: EpisodeSearch
+        payload_key: episodeIds
+      - name: radarr
+        command: MoviesSearch
+        payload_key: movieIds
+      - name: lidarr
+        command: AlbumSearch
+        payload_key: albumIds
+
   uplink_gating:
     mode: pause
     grace_seconds: 300

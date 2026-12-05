@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+# =============================================================================
+# frey-media-backfill - make everything that was requested actually arrive
+# Managed by Ansible role: media_acquisition. Do not edit on the Pi.
+# =============================================================================
+#
+# THE PROBLEM
+#
+# Measured 2026-12-04: 451 monitored episodes missing, 323 of them with
+# nothing in the download client, and 420 of the 451 had aired more than a
+# year earlier. Merlin was 65 of those with ZERO history records - added and
+# never searched once.
+#
+# The reason is structural, not a fault. The only recurring acquisition task
+# any *arr runs is RSS Sync, and RSS shows what indexers publish NOW, so it
+# can never surface an episode from 2008. Nothing in Sonarr and nothing in
+# Frey ever searched the back catalogue, so the backlog only shrank when
+# somebody opened the UI and clicked. This closes that loop.
+#
+# WHY IT IS BUILT AROUND NOT BANNING INDEXERS
+#
+# The obvious implementation - ask each *arr to search everything missing - is
+# the single most destructive thing you can do here, and it has already been
+# done by accident. Prowlarr stamps `disabledTill` at failure + 24h, and every
+# FAILED RETRY RESETS THE FULL 24 HOURS. So searching on a bad link does not
+# just fail, it locks every indexer out for a day and keeps extending it. On
+# 2026-12-04 a SINGLE search, run to verify something unrelated, banned all
+# seven indexers for 24h because the uplink had quietly degraded to 33% packet
+# loss. Prowlarr also 429s if hammered, which reads exactly like a regression.
+#
+# So the search is the easy part. Everything below it is the gate that decides
+# whether searching right now is safe, and the rule is: when in doubt, do
+# nothing and say why. A run that skips costs one missed cycle; a run that
+# searches into a bad link costs a day of no searches at all.
+#
+# THE GATES, AND WHY EACH ONE EARNS ITS PLACE
+#
+#   connectivity != full   "portal" looks online and is not - a captive portal
+#                          answers every probe and resolves nothing usefully.
+#   metered                someone's phone hotspot. Draining it is rude.
+#   uplink quality         THE ONE THAT MATTERS. Loss and latency, measured on
+#                          the uplink interface. 33% loss is what caused the
+#                          ban above, and nothing else in the chain noticed.
+#   tunnel unhealthy       searches leave through the VPN; no tunnel, no search.
+#   DNS in the namespace   the clients resolve through Gluetun, NOT through
+#                          frey-media-dns. When that breaks, .NET fails with
+#                          SocketException(11) under ConnectToTcpHostAsync,
+#                          which is EAI_AGAIN, and every indexer "fails" and
+#                          earns a 24h ban while the host resolves perfectly.
+#   an indexer is banned   never search while anything is already disabled: a
+#                          failed retry extends the ban instead of clearing it.
+#                          Wait for it to expire on its own.
+#   *arr indexer health    the app's own verdict, which outlives the outage.
+#   queue saturated        adding work to a client that is already stalling is
+#                          what feeds the Cleanuparr reap loop below.
+#   backoff               a ban that appeared right after our own searches
+#                          means this judged the link wrong. Back off hard.
+#
+# WHAT IT DOES BESIDES SEARCHING
+#
+# Releasing blocklisted entries, because otherwise "everything requested gets
+# downloaded" is false by construction. Every one of the 104 download failures
+# in history read "Manually marked as failed" - that is Cleanuparr reaping a
+# download that stalled on a weak uplink. It blocklists the release and asks
+# for another, and an episode eventually runs out of candidates and can never
+# be grabbed again: Robin Hood was 20 blocklisted of 23 still missing, The IT
+# Crowd 18 of 21, Zorro 9 of 10. Those releases were never bad, the transport
+# was. So old blocklist entries are released a few at a time, and the search
+# pass above picks the episode up again.
+#
+# RUN IT BY HAND
+#
+#   frey-media-backfill status   what it would do, and which gate is blocking
+#   frey-media-backfill run      do it (the timer's mode)
+# =============================================================================
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+STATE_DIR = os.environ.get('FREY_BACKFILL_STATE_DIR', '{{ media_acquisition.backfill.state_dir }}')
+STATE_FILE = os.path.join(STATE_DIR, 'state.json')
+METRIC_DIR = os.environ.get('FREY_BACKFILL_METRIC_DIR', '{{ frey.base_dir }}/metrics/textfile')
+METRIC_FILE = os.path.join(METRIC_DIR, 'media_backfill.prom')
+
+UPLINK_IFACE = '{{ network_gateway.upstream.interface }}'
+VPN_CONTAINER = '{{ media_acquisition.vpn.container_name }}'
+PROWLARR_PORT = {{ media_acquisition.services.prowlarr.port }}
+PROWLARR_API = '{{ media_acquisition.services.prowlarr.api_version }}'
+
+MAX_SEARCHES = {{ media_acquisition.backfill.max_items_per_run }}
+MAX_RELEASES = {{ media_acquisition.backfill.max_blocklist_releases_per_run }}
+RESEARCH_AFTER = {{ media_acquisition.backfill.research_after_hours }} * 3600
+BLOCKLIST_MIN_AGE = {{ media_acquisition.backfill.blocklist_min_age_hours }} * 3600
+MAX_QUEUE = {{ media_acquisition.backfill.max_queue_items }}
+MAX_STALLED_RATIO = {{ media_acquisition.backfill.max_stalled_ratio }}
+MAX_LOSS_PCT = {{ media_acquisition.backfill.max_packet_loss_pct }}
+MAX_RTT_MS = {{ media_acquisition.backfill.max_rtt_ms }}
+PROBE_TARGET = '{{ media_acquisition.backfill.probe_target }}'
+BACKOFF_SECONDS = {{ media_acquisition.backfill.backoff_hours }} * 3600
+
+# name port api wanted_endpoint id_key command payload_key
+SERVICES = [
+{% for s in media_acquisition.backfill.services %}
+{% if media_acquisition.services[s.name].enabled | bool %}
+    {'name': '{{ s.name }}', 'port': {{ media_acquisition.services[s.name].port }},
+     'api': '{{ media_acquisition.services[s.name].api_version }}',
+     'command': '{{ s.command }}', 'payload_key': '{{ s.payload_key }}'},
+{% endif %}
+{% endfor %}
+]
+
+
+def log(message):
+    subprocess.run(['logger', '-t', 'frey-media-backfill', '--', message], check=False)
+    if sys.stdout.isatty():
+        print(message)
+
+
+# -----------------------------------------------------------------------------
+# Talking to the apps
+#
+# Every *arr reads its own API key out of its own /config/config.xml, so no
+# key is ever stored in this file or passed on a command line. The response is
+# written to a file inside the container and copied out with `docker cp`
+# rather than piped: a `docker exec` pipe truncates around 4KB, intermittently,
+# and the wanted list is well over a megabyte -- which would look exactly like
+# the app returning malformed JSON.
+# -----------------------------------------------------------------------------
+
+def app_request(service, port, api, endpoint, method='GET', payload=None):
+    remote = '/tmp/frey-backfill-response.json'
+    script = (
+        'key=$(sed -n "s#.*<ApiKey>\\(.*\\)</ApiKey>.*#\\1#p" /config/config.xml); '
+        '[ -n "${key}" ] || exit 9; '
+        'curl -fsS --max-time "${REQ_TIMEOUT}" -X "${REQ_METHOD}" '
+        '-H "X-Api-Key: ${key}" -H "Content-Type: application/json" '
+        '${REQ_BODY:+--data "${REQ_BODY}"} '
+        '-o "${REQ_OUT}" "http://127.0.0.1:${REQ_PORT}/api/${REQ_API}/${REQ_ENDPOINT}"'
+    )
+    env = ['-e', 'REQ_PORT=%d' % port, '-e', 'REQ_API=' + api,
+           '-e', 'REQ_ENDPOINT=' + endpoint, '-e', 'REQ_METHOD=' + method,
+           '-e', 'REQ_OUT=' + remote, '-e', 'REQ_TIMEOUT=90']
+    if payload is not None:
+        env += ['-e', 'REQ_BODY=' + json.dumps(payload)]
+    try:
+        subprocess.run(['docker', 'exec'] + env + [service, 'sh', '-c', script],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    local = os.path.join(STATE_DIR, 'response-%s.json' % service)
+    try:
+        subprocess.run(['docker', 'cp', '%s:%s' % (service, remote), local],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(local, encoding='utf-8') as handle:
+            return json.load(handle)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
+# -----------------------------------------------------------------------------
+# The gates
+# -----------------------------------------------------------------------------
+
+def nmcli(args):
+    try:
+        return subprocess.check_output(['nmcli'] + args, text=True,
+                                       stderr=subprocess.DEVNULL, timeout=20).strip()
+    except (subprocess.SubprocessError, OSError):
+        return ''
+
+
+def uplink_is_usable():
+    return nmcli(['-t', '-f', 'CONNECTIVITY', 'general', 'status']).splitlines()[:1] == ['full']
+
+
+def uplink_is_metered():
+    # Only an explicit "yes": NetworkManager says "yes (guessed)" for almost
+    # every public network, and treating a guess as fact would stop this
+    # running anywhere. Same rule as frey-media-gate.
+    value = nmcli(['-t', '-f', 'GENERAL.METERED', 'device', 'show', UPLINK_IFACE])
+    return value.split(':', 1)[-1].strip() == 'yes'
+
+
+def uplink_quality():
+    """(loss_pct, avg_rtt_ms) measured on the uplink, or None if unmeasurable.
+
+    This is the gate the 2026-12-04 ban needed and did not have. `nmcli` said
+    `full` and generate_204 answered 204 the whole time, while the link was at
+    33% loss and 690ms - and a search into that banned every indexer for 24h.
+    A reachable link is not a usable one.
+    """
+    try:
+        out = subprocess.run(['ping', '-c', '10', '-W', '2', '-I', UPLINK_IFACE, PROBE_TARGET],
+                             capture_output=True, text=True, timeout=60).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    loss = re.search(r'([\d.]+)% packet loss', out)
+    rtt = re.search(r'min/avg/max[^=]*= [\d.]+/([\d.]+)/', out)
+    if not loss:
+        return None
+    return (float(loss.group(1)), float(rtt.group(1)) if rtt else None)
+
+
+def tunnel_is_healthy():
+    try:
+        state = subprocess.check_output(
+            ['docker', 'inspect', '-f', '{{ '{{' }}.State.Health.Status{{ '}}' }}', VPN_CONTAINER],
+            text=True, stderr=subprocess.DEVNULL, timeout=30).strip()
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return state == 'healthy'
+
+
+def indexer_hosts():
+    data = app_request('prowlarr', PROWLARR_PORT, PROWLARR_API, 'indexer')
+    if not isinstance(data, list):
+        return []
+    hosts = []
+    for entry in data:
+        url = entry.get('indexerUrls') or []
+        url = (url[0] if url else entry.get('baseUrl')) or ''
+        found = re.match(r'https?://([^/:]+)', url)
+        if found:
+            hosts.append(found.group(1))
+    return hosts
+
+
+def dns_works_in_the_tunnel(hosts):
+    """At least one indexer hostname must resolve from inside the namespace.
+
+    The download clients resolve through Gluetun's own resolver, never through
+    frey-media-dns, so the host resolving perfectly says nothing at all. When
+    this is broken every indexer fails and earns a 24h ban, which is the most
+    expensive way to discover it.
+
+    "At least one" rather than "all", deliberately: a single public tracker
+    whose domain has died must not block the backlog forever.
+    """
+    if not hosts:
+        return False
+    for host in hosts[:4]:
+        try:
+            done = subprocess.run(['docker', 'exec', 'prowlarr', 'getent', 'hosts', host],
+                                  capture_output=True, timeout=30)
+        except (subprocess.SubprocessError, OSError):
+            continue
+        if done.returncode == 0 and done.stdout.strip():
+            return True
+    return False
+
+
+def banned_indexers():
+    data = app_request('prowlarr', PROWLARR_PORT, PROWLARR_API, 'indexerstatus')
+    if not isinstance(data, list):
+        return None
+    return [entry for entry in data if entry.get('disabledTill')]
+
+
+def indexer_health_complaints(service):
+    data = app_request(service['name'], service['port'], service['api'], 'health')
+    if not isinstance(data, list):
+        return None
+    return [item for item in data if str(item.get('source', '')).startswith('Indexer')]
+
+
+def queue_pressure(service):
+    """(total, stalled) for this app's queue, or None.
+
+    Counted per EPISODE, which is what the app reports - 129 queue records
+    against 26 torrents is season packs, not a desync.
+    """
+    data = app_request(service['name'], service['port'], service['api'],
+                       'queue?pageSize=1000&includeUnknownItems=true')
+    if not isinstance(data, dict):
+        return None
+    records = data.get('records') or []
+    stalled = 0
+    for record in records:
+        state = str(record.get('trackedDownloadStatus', '')).lower()
+        message = ' '.join(str(m.get('messages', '')) for m in (record.get('statusMessages') or []))
+        if 'warning' in state or 'stalled' in message.lower():
+            stalled += 1
+    return (data.get('totalRecords', len(records)), stalled)
+
+
+# -----------------------------------------------------------------------------
+# State
+# -----------------------------------------------------------------------------
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding='utf-8') as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        state = {}
+    state.setdefault('last_search', {})
+    state.setdefault('backoff_until', 0)
+    state.setdefault('failures', 0)
+    return state
+
+
+def save_state(state):
+    try:
+        pathlib.Path(STATE_DIR).mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            json.dump(state, handle)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+# -----------------------------------------------------------------------------
+# Choosing what to search
+# -----------------------------------------------------------------------------
+
+def wanted_ids(service):
+    data = app_request(service['name'], service['port'], service['api'],
+                       'wanted/missing?pageSize=1000&includeSeries=false&monitored=true')
+    if not isinstance(data, dict):
+        return None
+    return [record['id'] for record in (data.get('records') or []) if record.get('id')]
+
+
+def queued_ids(service):
+    data = app_request(service['name'], service['port'], service['api'],
+                       'queue?pageSize=1000&includeUnknownItems=true')
+    if not isinstance(data, dict):
+        return set()
+    keys = ('episodeId', 'movieId', 'albumId')
+    found = set()
+    for record in data.get('records') or []:
+        for key in keys:
+            if record.get(key):
+                found.add(record[key])
+    return found
+
+
+def due_for_search(service, ids, queued, state, now):
+    """Never-searched first, then longest-ago, so everything gets a turn.
+
+    Oldest-attempt-first is what makes the promise "everything requested is
+    eventually searched" true rather than aspirational: without it the first
+    page of the backlog is searched forever and Merlin's 65 episodes, which
+    had never been searched once, would stay at zero.
+    """
+    prefix = service['name'] + ':'
+    due = []
+    for item in ids:
+        if item in queued:
+            # Already coming. Searching it again would grab a second release
+            # for the same episode.
+            continue
+        last = state['last_search'].get(prefix + str(item), 0)
+        if now - last >= RESEARCH_AFTER:
+            due.append((last, item))
+    due.sort()
+    return [item for _, item in due]
+
+
+def prune_state(state, seen_keys):
+    """Forget items that are no longer wanted, or the file grows forever."""
+    state['last_search'] = {k: v for k, v in state['last_search'].items() if k in seen_keys}
+
+
+# -----------------------------------------------------------------------------
+# Blocklist rehabilitation
+# -----------------------------------------------------------------------------
+
+def release_blocklist(service, now, limit):
+    """Let old blocklisted releases be tried again, oldest first.
+
+    These were not bad releases. Every failure in history read "Manually
+    marked as failed" - Cleanuparr reaping a download that stalled on a weak
+    uplink - and once every candidate for an episode is blocklisted it can
+    never be grabbed again. Released a few at a time so a genuinely bad
+    release is not immediately regrabbed in bulk.
+    """
+    data = app_request(service['name'], service['port'], service['api'],
+                       'blocklist?pageSize=500&sortKey=date&sortDirection=ascending')
+    if not isinstance(data, dict):
+        return 0
+    released = 0
+    for record in data.get('records') or []:
+        if released >= limit:
+            break
+        stamp = str(record.get('date') or '')
+        try:
+            when = time.mktime(time.strptime(stamp[:19], '%Y-%m-%dT%H:%M:%S'))
+        except ValueError:
+            continue
+        if now - when < BLOCKLIST_MIN_AGE:
+            # Ascending by date, so nothing later is older either.
+            break
+        if app_request(service['name'], service['port'], service['api'],
+                       'blocklist/%s' % record['id'], method='DELETE') is None:
+            # DELETE returns an empty body, which app_request reports as None;
+            # treat a clean exit as done by re-reading on the next run instead
+            # of guessing here.
+            pass
+        released += 1
+    return released
+
+
+# -----------------------------------------------------------------------------
+# Metrics
+# -----------------------------------------------------------------------------
+
+def emit_metrics(wanted, not_queued, searched, released, skip_reason, blocked):
+    if not os.path.isdir(METRIC_DIR):
+        return
+    reasons = ['ok', 'uplink', 'quality', 'metered', 'tunnel', 'dns',
+               'indexer-banned', 'indexer-health', 'queue-full', 'backoff', 'error']
+    lines = [
+        '# HELP frey_backfill_wanted_items Monitored items with no file.',
+        '# TYPE frey_backfill_wanted_items gauge',
+        'frey_backfill_wanted_items %d' % wanted,
+        '# HELP frey_backfill_wanted_not_queued Wanted items with nothing in the download client.',
+        '# TYPE frey_backfill_wanted_not_queued gauge',
+        'frey_backfill_wanted_not_queued %d' % not_queued,
+        '# HELP frey_backfill_searches_total Items handed to an *arr to search.',
+        '# TYPE frey_backfill_searches_total counter',
+        'frey_backfill_searches_total %d' % searched,
+        '# HELP frey_backfill_blocklist_released_total Blocklisted releases allowed to be tried again.',
+        '# TYPE frey_backfill_blocklist_released_total counter',
+        'frey_backfill_blocklist_released_total %d' % released,
+        '# HELP frey_backfill_blocked Which gate stopped this run (1 for the active one).',
+        '# TYPE frey_backfill_blocked gauge',
+    ]
+    for reason in reasons:
+        lines.append('frey_backfill_blocked{reason="%s"} %d' % (reason, 1 if reason == skip_reason else 0))
+    lines += [
+        '# HELP frey_backfill_last_run_seconds Unix time of the last backfill run.',
+        '# TYPE frey_backfill_last_run_seconds gauge',
+        'frey_backfill_last_run_seconds %d' % int(time.time()),
+        '# HELP frey_backfill_last_search_seconds Unix time searches were last actually issued.',
+        '# TYPE frey_backfill_last_search_seconds gauge',
+        'frey_backfill_last_search_seconds %d' % blocked,
+    ]
+    try:
+        tmp = METRIC_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            handle.write('\n'.join(lines) + '\n')
+        os.replace(tmp, METRIC_FILE)
+    except OSError:
+        pass
+
+
+# -----------------------------------------------------------------------------
+# The run
+# -----------------------------------------------------------------------------
+
+def gate(state, now):
+    """The one decision that matters: is searching safe right now?
+
+    Returns a skip reason, or None to proceed.
+    """
+    if now < state.get('backoff_until', 0):
+        return 'backoff'
+    if not uplink_is_usable():
+        return 'uplink'
+    if uplink_is_metered():
+        return 'metered'
+    quality = uplink_quality()
+    if quality is None:
+        return 'quality'
+    loss, rtt = quality
+    if loss > MAX_LOSS_PCT or (rtt is not None and rtt > MAX_RTT_MS):
+        return 'quality'
+    if not tunnel_is_healthy():
+        return 'tunnel'
+    hosts = indexer_hosts()
+    if not dns_works_in_the_tunnel(hosts):
+        return 'dns'
+    banned = banned_indexers()
+    if banned is None:
+        return 'error'
+    if banned:
+        # Never retry into an existing ban: a failed attempt re-stamps
+        # disabledTill at another full 24h. Waiting is strictly faster.
+        return 'indexer-banned'
+    return None
+
+
+def run(apply_changes=True):
+    now = int(time.time())
+    state = load_state()
+    pathlib.Path(STATE_DIR).mkdir(parents=True, exist_ok=True)
+
+    totals = {'wanted': 0, 'not_queued': 0}
+    reason = gate(state, now)
+
+    per_service = []
+    seen_keys = set()
+    for service in SERVICES:
+        ids = wanted_ids(service)
+        if ids is None:
+            continue
+        queued = queued_ids(service)
+        totals['wanted'] += len(ids)
+        totals['not_queued'] += len([i for i in ids if i not in queued])
+        seen_keys.update(service['name'] + ':' + str(i) for i in ids)
+        per_service.append((service, ids, queued))
+
+    searched = released = 0
+    if reason is None:
+        for service, ids, queued in per_service:
+            complaints = indexer_health_complaints(service)
+            if complaints:
+                reason = 'indexer-health'
+                break
+            pressure = queue_pressure(service)
+            if pressure is None:
+                reason = 'error'
+                break
+            total, stalled = pressure
+            if total >= MAX_QUEUE:
+                reason = 'queue-full'
+                break
+            if total and (stalled / float(total)) > MAX_STALLED_RATIO:
+                # The client is already struggling. More work turns stalls into
+                # Cleanuparr reaps, and reaps into an exhausted blocklist.
+                reason = 'queue-full'
+                break
+
+            due = due_for_search(service, ids, queued, state, now)
+            batch = due[:MAX_SEARCHES - searched]
+            if batch and apply_changes:
+                sent = app_request(service['name'], service['port'], service['api'], 'command',
+                                   method='POST',
+                                   payload={'name': service['command'], service['payload_key']: batch})
+                if sent is None:
+                    reason = 'error'
+                    break
+                for item in batch:
+                    state['last_search'][service['name'] + ':' + str(item)] = now
+                searched += len(batch)
+                log('%s: searching %d of %d wanted (%d never searched)'
+                    % (service['name'], len(batch), len(ids),
+                       len([i for i in due if state['last_search'].get(service['name'] + ':' + str(i), 0) == 0])))
+            elif batch:
+                searched += len(batch)
+            if apply_changes and released < MAX_RELEASES:
+                released += release_blocklist(service, now, MAX_RELEASES - released)
+            if searched >= MAX_SEARCHES:
+                break
+
+        # Did our own searches break anything? A ban appearing now means the
+        # gate judged the link wrong, so stop trying for a while rather than
+        # extending every disabledTill by another day.
+        if apply_changes and searched:
+            after = banned_indexers()
+            if after:
+                state['failures'] = state.get('failures', 0) + 1
+                state['backoff_until'] = now + BACKOFF_SECONDS * min(state['failures'], 4)
+                log('indexers went down right after searching; backing off for %d h'
+                    % (BACKOFF_SECONDS * min(state["failures"], 4) // 3600))
+                reason = 'indexer-banned'
+            else:
+                state['failures'] = 0
+
+    if apply_changes:
+        prune_state(state, seen_keys)
+        state['last_run'] = now
+        if searched:
+            state['last_searched_at'] = now
+        save_state(state)
+
+    emit_metrics(totals['wanted'], totals['not_queued'], searched, released,
+                 reason or 'ok', state.get('last_searched_at', 0))
+
+    if reason:
+        log('nothing searched: %s (%d wanted, %d with nothing downloading)'
+            % (reason, totals['wanted'], totals['not_queued']))
+    return reason, totals, searched, released
+
+
+def status():
+    reason, totals, searched, released = run(apply_changes=False)
+    print('wanted                : %d' % totals['wanted'])
+    print('nothing downloading   : %d' % totals['not_queued'])
+    print('gate                  : %s' % (reason or 'open - searching is safe'))
+    if reason is None:
+        print('would search now      : %d' % searched)
+    quality = uplink_quality()
+    if quality:
+        print('uplink                : %.0f%% loss, %s ms avg'
+              % (quality[0], '%.0f' % quality[1] if quality[1] else '?'))
+    banned = banned_indexers()
+    print('indexers banned       : %s' % ('unknown' if banned is None else len(banned)))
+
+
+if __name__ == '__main__':
+    verb = sys.argv[1] if len(sys.argv) > 1 else 'run'
+    try:
+        if verb == 'status':
+            status()
+        elif verb == 'run':
+            run()
+        else:
+            print('usage: frey-media-backfill {run|status}', file=sys.stderr)
+            sys.exit(2)
+    except Exception as exc:  # noqa: BLE001 - a backfill must never fail a boot
+        print('backfill failed: ' + type(exc).__name__, file=sys.stderr)
+        sys.exit(1)

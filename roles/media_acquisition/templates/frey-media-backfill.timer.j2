@@ -1,0 +1,18 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Periodically search for requested media nothing has looked for
+Documentation=file:///usr/local/bin/frey-media-backfill
+
+[Timer]
+# Well after boot: the stack, the tunnel and the gate all have to have settled
+# or the first run just measures a system that has not started yet.
+OnBootSec=12min
+OnUnitActiveSec={{ media_acquisition.backfill.interval }}
+# Slow on purpose. Three items every half hour clears a 450-item backlog in
+# about three days; anything faster buys nothing and risks the 24h indexer
+# bans that make the backlog worse rather than better.
+AccuracySec=2min
+Unit=frey-media-backfill.service
+
+[Install]
+WantedBy=timers.target

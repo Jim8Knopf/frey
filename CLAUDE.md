@@ -259,6 +259,19 @@ Riseup helper's lock, because two concurrent `compose up --force-recreate`
 runs on one service is the only way it could do harm. See
 `roles/media_acquisition/README.md`.
 
+**Nothing in any *arr searches its own back catalogue**, so a missing-episode
+backlog never shrinks on its own: RSS Sync only shows what indexers publish
+*now*. `frey-media-backfill` drains it, three items every 30 minutes, and
+`frey-media-backfill status` names the gate that is shut. **Never "just search
+everything missing"** — Prowlarr stamps `disabledTill` at failure+24h and every
+failed retry resets the full day, so one search on a lossy link banned all
+seven indexers on 2026-12-04. That is why nine gates (uplink, metered,
+loss/RTT, tunnel, DNS *inside the tunnel*, existing bans, *arr indexer health,
+queue saturation, backoff) sit in front of it and a skipped run is the normal
+outcome. It also releases old blocklist entries, because Cleanuparr's reap loop
+otherwise exhausts every candidate release for an episode and it can never be
+grabbed again.
+
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
 competes with the gateway for CPU, so quality profiles chase direct play
 (H.264 + AAC, 1080p, reject 2160p/HDR-only/AV1) rather than relying on

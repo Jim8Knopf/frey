@@ -1,0 +1,29 @@
+---
+# Disabling it has to actually remove it: a timer left enabled keeps running
+# the old script forever, which is how this repo has been bitten before.
+- name: Stop and disable the media backfill timer
+  ansible.builtin.systemd_service:
+    name: frey-media-backfill.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the media backfill files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/frey-media-backfill.timer
+    - /etc/systemd/system/frey-media-backfill.service
+    - /usr/local/bin/frey-media-backfill
+    - "{{ frey.base_dir }}/metrics/textfile/media_backfill.prom"
+  register: backfill_removed
+  tags: [media, media_acquisition]
+
+- name: Reload systemd after removing the media backfill
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: backfill_removed is changed
+  tags: [media, media_acquisition]

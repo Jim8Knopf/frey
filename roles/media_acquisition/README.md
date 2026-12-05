@@ -705,6 +705,70 @@ The same shape as the rest of this file: **a setting correct on disk is not
 the setting the kernel is running**, and here, a container correct in
 `docker inspect` is not a container on the network you think it is.
 
+### Making sure what was requested actually arrives
+
+**No *arr ever searches its own back catalogue.** The only recurring
+acquisition task any of them runs is RSS Sync, and RSS shows what indexers
+publish *now* — it can never surface an episode that aired in 2008. Measured
+2026-12-04: **451 monitored episodes missing, 323 with nothing in the download
+client, and 420 of the 451 aired over a year earlier.** Merlin was 65 of those
+with **zero history records** — added and never searched once. The backlog only
+shrank when somebody opened the UI and clicked.
+
+`frey-media-backfill` closes that loop, every 30 minutes, three items a run.
+`frey-media-backfill status` says what it would do and which gate is shut.
+
+**The searching is the easy part — the refusal is the feature.** The obvious
+implementation, asking each *arr to search everything missing, is the single
+most destructive thing available here, and it has already happened by
+accident. Prowlarr stamps `disabledTill` at failure + 24h and **every failed
+retry resets the full 24 hours**, so searching on a bad link does not just
+fail — it locks every indexer out for a day and keeps extending it. On
+2026-12-04 one search, run to verify something unrelated, banned all seven
+indexers because the uplink had quietly degraded to 33% packet loss.
+
+So nine gates sit in front of the search, and a run that skips is the normal,
+correct outcome:
+
+| Gate | Why it earns its place |
+| --- | --- |
+| `uplink` | connectivity must be `full`. A captive portal answers every probe and resolves nothing useful |
+| `metered` | someone's phone hotspot. Only an explicit `yes` counts — NetworkManager guesses `yes (guessed)` for almost every public network |
+| `quality` | **the one the ban needed and did not have.** Loss and RTT measured on the uplink interface; `full` plus a 204 told us nothing while the link sat at 33% loss and 690 ms |
+| `tunnel` | searches leave through the VPN; no tunnel, no search |
+| `dns` | the clients resolve through Gluetun, **not** `frey-media-dns`, so the host resolving perfectly says nothing. When this breaks, .NET raises `SocketException(11)` under `ConnectToTcpHostAsync` — EAI_AGAIN — and every indexer "fails" into a 24h ban |
+| `indexer-banned` | **never retry into an existing ban.** A failed attempt re-stamps `disabledTill` at another full day, so waiting is strictly faster than trying |
+| `indexer-health` | the app's own verdict, which outlives the outage |
+| `queue-full` | piling work onto a client that is already stalling turns downloads into Cleanuparr reaps, and reaps into an exhausted blocklist |
+| `backoff` | a ban appearing right after our own searches means the gate judged the link wrong. Back off 6h, doubling to 24h |
+
+**Everything wanted eventually gets a turn.** Selection is
+never-searched-first, then longest-ago, with a one-week re-search window — so
+the backlog rotates instead of the first page being searched forever, which is
+the only reason "everything requested is eventually searched" is true rather
+than aspirational. Items already in the download client are skipped, or a
+second release gets grabbed for the same episode. At three an hour a 450-item
+backlog clears in about three days.
+
+**It also releases old blocklist entries**, because otherwise "everything
+requested gets downloaded" is false by construction. Every one of the 104
+download failures in history read `Manually marked as failed` — Cleanuparr
+reaping a download that stalled on a weak uplink. It blocklists the release and
+asks for another, and an episode eventually runs out of candidates and can
+**never** be grabbed again: Robin Hood was 20 blocklisted of 23 still missing,
+The IT Crowd 18 of 21, Zorro 9 of 10. Those releases were never bad — the
+transport was. Entries older than a day are released two per run, and the
+search pass picks the episode up again.
+
+`media_backfill.prom` carries the backlog, the searches and release counters,
+and `frey_backfill_blocked{reason=...}` so the shut gate is visible in Grafana.
+`FreyBackfillNotProgressing` warns if nothing has been searched for 48h while
+items are still wanted — that is a gate stuck shut, not a gate doing its job.
+
+Tuning lives in `media_acquisition.backfill`. If indexers ever start getting
+banned, `max_items_per_run` and `interval` are the first two things to move,
+not the quality thresholds.
+
 ## Download Speed
 
 Diagnose in this order. Measured figures below are from 2026-11-09 on a

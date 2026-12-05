@@ -348,6 +348,36 @@ groups:
             containers disagree, which a full `--tags media_acquisition`
             deploy settles.
 
+  - name: frey_backfill
+    rules:
+
+      - alert: FreyBackfillNotProgressing
+        # frey-media-backfill refuses to search unless the uplink, the tunnel,
+        # DNS inside the tunnel, every indexer and the download queue all look
+        # healthy -- and refusing is the common, correct outcome. What is not
+        # healthy is refusing for days while things are still wanted, which
+        # means a gate is permanently shut: an indexer stuck banned, a link
+        # that never clears the loss threshold, or the timer not running.
+        #
+        # `> 0` on the timestamp keeps a fresh install quiet: it has never
+        # searched, and that is not yet a fault.
+        expr: |-
+          frey_backfill_last_search_seconds > 0
+          and (time() - frey_backfill_last_search_seconds) > {{ 60 * 60 * 48 }}
+          and frey_backfill_wanted_not_queued > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Nothing has been searched for 48h with {{ go }} $value {{ og }} items still wanted'
+          description: >-
+            The backlog is not being worked. `frey-media-backfill status` names
+            the gate that is shut -- most often `indexer-banned` (wait, never
+            retry: a failed retry re-stamps the 24h ban) or `quality` (the
+            uplink is too lossy to search without earning one). Check
+            `systemctl list-timers frey-media-backfill.timer` if the gate reads
+            open. roles/media_acquisition/README.md has the full list.
+
   - name: frey_immich
     rules:
 

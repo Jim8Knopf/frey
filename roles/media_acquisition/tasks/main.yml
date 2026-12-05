@@ -26,6 +26,9 @@
 - name: Configure uplink gating and audiobook imports
   ansible.builtin.import_tasks: gating.yml
 
+- name: Search for requested media nothing has looked for yet
+  ansible.builtin.import_tasks: backfill.yml
+
 - name: Wire the media services together
   ansible.builtin.include_tasks:
     file: configure/main.yml
