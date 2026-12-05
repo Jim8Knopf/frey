@@ -349,6 +349,8 @@ def load_state():
     state.setdefault('last_search', {})
     state.setdefault('backoff_until', 0)
     state.setdefault('failures', 0)
+    state.setdefault('searched_total', 0)
+    state.setdefault('released_total', 0)
     return state
 
 
@@ -460,6 +462,9 @@ def release_blocklist(service, now, limit):
 # -----------------------------------------------------------------------------
 
 def emit_metrics(wanted, not_queued, searched, released, skip_reason, blocked):
+    # searched/released are CUMULATIVE here, not this run's counts: they are
+    # declared as counters, and a counter that resets to zero every run makes
+    # rate() and increase() produce nonsense and the graph sawtooth.
     if not os.path.isdir(METRIC_DIR):
         return
     reasons = ['ok', 'uplink', 'quality', 'metered', 'tunnel', 'dns',
@@ -618,12 +623,19 @@ def run(apply_changes=True):
     if apply_changes:
         prune_state(state, seen_keys)
         state['last_run'] = now
+        state['searched_total'] = state.get('searched_total', 0) + searched
+        state['released_total'] = state.get('released_total', 0) + released
         if searched:
             state['last_searched_at'] = now
         save_state(state)
 
-    emit_metrics(totals['wanted'], totals['not_queued'], searched, released,
-                 reason or 'ok', state.get('last_searched_at', 0))
+        # Only a real run publishes metrics. `status` is a reporting verb and
+        # must not touch them: it would otherwise advance the counters for
+        # searches it never issued, and overwrite the timer's verdict with one
+        # taken by hand at a different moment.
+        emit_metrics(totals['wanted'], totals['not_queued'],
+                     state.get('searched_total', 0), state.get('released_total', 0),
+                     reason or 'ok', state.get('last_searched_at', 0))
 
     if reason:
         log('nothing searched: %s (%d wanted, %d with nothing downloading)'

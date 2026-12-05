@@ -448,6 +448,31 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         self.assertEqual(self.metric("frey_backfill_wanted_items"), 4)
         self.assertEqual(self.metric("frey_backfill_wanted_not_queued"), 3)
 
+    def test_the_counters_accumulate_across_runs(self):
+        """They are declared as Prometheus counters, so they must never reset:
+        a counter that drops to zero every run makes rate() and increase()
+        produce nonsense."""
+        self.set_wanted("sonarr", list(range(1, 51)))
+        self.set_wanted("radarr", [])
+        self.run_backfill()
+        self.assertEqual(self.metric("frey_backfill_searches_total"), 3)
+        self.run_backfill()
+        self.assertEqual(self.metric("frey_backfill_searches_total"), 6)
+        self.run_backfill()
+        self.assertEqual(self.metric("frey_backfill_searches_total"), 9)
+
+    def test_status_does_not_advance_the_counters(self):
+        """With items still due, so a status run that published metrics would
+        visibly inflate them for searches it never issued."""
+        self.set_wanted("sonarr", list(range(1, 51)))
+        self.set_wanted("radarr", [])
+        self.run_backfill()
+        self.assertEqual(self.metric("frey_backfill_searches_total"), 3)
+        result = self.run_backfill("status")
+        self.assertIn("would search now", result.stdout)
+        self.assertEqual(self.metric("frey_backfill_searches_total"), 3)
+        self.assertEqual(len(self.searched_ids()), 3)
+
     def test_monitoring_switched_off_writes_no_metric(self):
         self.env["FREY_BACKFILL_METRIC_DIR"] = str(self.root / "absent")
         result = self.run_backfill()
