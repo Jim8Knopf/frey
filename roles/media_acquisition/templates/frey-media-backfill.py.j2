@@ -100,7 +100,7 @@ MAX_SEARCHES = {{ media_acquisition.backfill.max_items_per_run }}
 MAX_RELEASES = {{ media_acquisition.backfill.max_blocklist_releases_per_run }}
 RESEARCH_AFTER = {{ media_acquisition.backfill.research_after_hours }} * 3600
 BLOCKLIST_MIN_AGE = {{ media_acquisition.backfill.blocklist_min_age_hours }} * 3600
-MAX_QUEUE = {{ media_acquisition.backfill.max_queue_items }}
+MAX_TORRENTS = {{ media_acquisition.backfill.max_active_torrents }}
 MAX_STALLED_RATIO = {{ media_acquisition.backfill.max_stalled_ratio }}
 MAX_LOSS_PCT = {{ media_acquisition.backfill.max_packet_loss_pct }}
 MAX_RTT_MS = {{ media_acquisition.backfill.max_rtt_ms }}
@@ -307,23 +307,33 @@ def indexer_health_complaints(service):
 
 
 def queue_pressure(service):
-    """(total, stalled) for this app's queue, or None.
+    """(torrents, stalled_torrents) in flight for this app, or None.
 
-    Counted per EPISODE, which is what the app reports - 129 queue records
-    against 26 torrents is season packs, not a desync.
+    Counted in TORRENTS, not queue records, and the distinction is the whole
+    point. An *arr queue is per EPISODE: measured 2026-12-05, Sonarr reported
+    111 records for 14 torrents, because a season pack produces one record per
+    episode it contains. A cap expressed in records therefore throttles TV at
+    roughly an eighth of its intended value - this gate was set to 60 meaning
+    "60 downloads" and was in fact stopping everything at about eight, which
+    held the backlog shut while the client was nearly idle.
+
+    Distinct downloadId is the honest unit: it is what qBittorrent actually
+    holds, and what the connection limits apply to.
     """
     data = app_request(service['name'], service['port'], service['api'],
                        'queue?pageSize=1000&includeUnknownItems=true')
     if not isinstance(data, dict):
         return None
-    records = data.get('records') or []
-    stalled = 0
-    for record in records:
+    torrents, stalled = set(), set()
+    for record in data.get('records') or []:
+        key = record.get('downloadId') or ('record-%s' % record.get('id'))
+        torrents.add(key)
         state = str(record.get('trackedDownloadStatus', '')).lower()
-        message = ' '.join(str(m.get('messages', '')) for m in (record.get('statusMessages') or []))
+        message = ' '.join(str(m.get('messages', ''))
+                           for m in (record.get('statusMessages') or []))
         if 'warning' in state or 'stalled' in message.lower():
-            stalled += 1
-    return (data.get('totalRecords', len(records)), stalled)
+            stalled.add(key)
+    return (len(torrents), len(stalled))
 
 
 # -----------------------------------------------------------------------------
@@ -560,7 +570,7 @@ def run(apply_changes=True):
                 reason = 'error'
                 break
             total, stalled = pressure
-            if total >= MAX_QUEUE:
+            if total >= MAX_TORRENTS:
                 reason = 'queue-full'
                 break
             if total and (stalled / float(total)) > MAX_STALLED_RATIO:

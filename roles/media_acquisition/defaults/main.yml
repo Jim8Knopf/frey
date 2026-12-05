@@ -171,11 +171,21 @@ media_acquisition:
     # that a whole backlog cycles first, so nothing is retried while anything
     # else has never been tried at all.
     research_after_hours: 168
-    # Stop adding work when the client already has this much in flight, or
-    # when too much of it is stalling. Piling searches onto a saturated
-    # client is what turns downloads into Cleanuparr reaps, and reaps into an
-    # exhausted blocklist that can never be grabbed again.
-    max_queue_items: 60
+    # Stop adding work when the client already has this many TORRENTS in
+    # flight for that app, or when too many of them are stalling. Piling
+    # searches onto a saturated client is what turns downloads into Cleanuparr
+    # reaps, and reaps into an exhausted blocklist that can never be grabbed
+    # again.
+    #
+    # Counted in torrents, NOT queue records, because an *arr queue is per
+    # episode: measured 2026-12-05, Sonarr reported 111 records for 14
+    # torrents. The first version of this capped records at 60 meaning "60
+    # downloads" and was really stopping TV at about eight, which held the
+    # whole backlog shut while qBittorrent sat nearly idle. 25 leaves room to
+    # drain against a client that was tuned for ~200 connections, and
+    # max_stalled_ratio is the gate that actually protects against
+    # over-committing a weak uplink.
+    max_active_torrents: 25
     max_stalled_ratio: 0.5
     # Release old blocklisted releases a few at a time so exhausted episodes
     # get another chance. They were stall victims, not bad releases.

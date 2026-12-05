@@ -65,7 +65,7 @@ class BackfillTest(unittest.TestCase):
         self.cfg = {
             "state_dir": str(self.state), "max_items_per_run": 3,
             "max_blocklist_releases_per_run": 2, "research_after_hours": 168,
-            "blocklist_min_age_hours": 24, "max_queue_items": 60,
+            "blocklist_min_age_hours": 24, "max_active_torrents": 25,
             "max_stalled_ratio": 0.5, "max_packet_loss_pct": 10,
             "max_rtt_ms": 400, "probe_target": "1.1.1.1", "backoff_hours": 6,
             "services": SERVICES,
@@ -119,11 +119,16 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         self.respond(service, "wanted/missing",
                      {"totalRecords": len(ids), "records": [{"id": i} for i in ids]})
 
-    def set_queue(self, service, ids, stalled=0):
+    def set_queue(self, service, ids, stalled=0, download_id=None):
+        """One torrent per id by default; pass download_id to share one.
+
+        Sharing it is how a season pack looks: many episode records, one
+        actual download.
+        """
         recs = []
         key = "episodeId" if service == "sonarr" else "movieId"
         for n, i in enumerate(ids):
-            r = {key: i}
+            r = {key: i, "id": i, "downloadId": download_id or ("dl-%s" % i)}
             if n < stalled:
                 r["trackedDownloadStatus"] = "warning"
             recs.append(r)
@@ -305,12 +310,27 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
     def test_a_saturated_queue_blocks_every_search(self):
         """Piling work onto a struggling client turns downloads into
         Cleanuparr reaps, and reaps into a blocklist with nothing left."""
-        self.set_queue("sonarr", list(range(100, 100 + 60)))
+        self.set_queue("sonarr", list(range(100, 100 + 25)))
         self.run_backfill()
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "queue-full")
 
+    def test_a_season_pack_does_not_look_like_a_full_queue(self):
+        """The units error that held the whole backlog shut.
+
+        An *arr queue is per EPISODE: measured 2026-12-05, Sonarr reported 111
+        records for 14 torrents. Capping records at 60 meaning "60 downloads"
+        was really stopping TV at about eight, with qBittorrent nearly idle.
+        One season pack is ONE download however many episodes it covers.
+        """
+        self.set_queue("sonarr", list(range(100, 160)), download_id="dl-pack")
+        self.run_backfill()
+        self.assertEqual(len(self.searched_ids()), 3)
+        self.assertNotEqual(self.blocked_reason(), "queue-full")
+
     def test_a_mostly_stalled_queue_blocks_every_search(self):
+        """Measured in torrents too: eight stalled torrents of ten is a client
+        that cannot carry more, whatever the episode count says."""
         self.set_queue("sonarr", list(range(100, 110)), stalled=8)
         self.run_backfill()
         self.assertEqual(self.searches(), [])

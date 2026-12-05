@@ -739,7 +739,7 @@ correct outcome:
 | `dns` | the clients resolve through Gluetun, **not** `frey-media-dns`, so the host resolving perfectly says nothing. When this breaks, .NET raises `SocketException(11)` under `ConnectToTcpHostAsync` — EAI_AGAIN — and every indexer "fails" into an escalating ban. Probed as described [below](#proving-dns-works-inside-the-tunnel) |
 | `indexer-banned` | only when **nothing** is usable. Searching with every indexer in backoff returns no results and stamps a fresh failure on each, escalating every ban. One flaky tracker does **not** block: a search skips an indexer Prowlarr has disabled, so it cannot extend that ban — and blocking on "any ban" was measured holding the backlog shut while six of seven indexers were healthy |
 | `indexer-health` | `IndexerSearchCheck` / `IndexerRssCheck` only — those mean every capable indexer is unusable. `IndexerStatusCheck` and `IndexerLongTermStatusCheck` mean *some* are down, which is the normal state of a public-tracker setup |
-| `queue-full` | piling work onto a client that is already stalling turns downloads into Cleanuparr reaps, and reaps into an exhausted blocklist |
+| `queue-full` | piling work onto a client that is already stalling turns downloads into Cleanuparr reaps, and reaps into an exhausted blocklist. Counted in **torrents** (`max_active_torrents`), never in queue records — an *arr queue is per *episode*, and Sonarr was measured reporting 111 records for 14 torrents, so a record-based cap throttles TV at roughly an eighth of its intended value |
 | `backoff` | a ban appearing right after our own searches means the gate judged the link wrong. Back off 6h, doubling to 24h |
 
 **Everything wanted eventually gets a turn.** Selection is
@@ -767,7 +767,10 @@ items are still wanted — that is a gate stuck shut, not a gate doing its job.
 
 Tuning lives in `media_acquisition.backfill`. If indexers ever start getting
 banned, `max_items_per_run` and `interval` are the first two things to move,
-not the quality thresholds.
+not the quality thresholds. If the backlog is not draining and the gate reads
+`queue-full` while the client looks idle, raise `max_active_torrents` — and
+check you are reading torrents and not episode records before believing the
+number.
 
 ### Proving DNS works inside the tunnel
 
