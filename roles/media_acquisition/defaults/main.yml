@@ -244,11 +244,30 @@ media_acquisition:
     # Doubling backoff, capped at 4x, if indexers go down right after our own
     # searches -- that means the gate judged the link wrong.
     backoff_hours: 6
+    # How much of a season must be missing before it is searched as a PACK
+    # rather than episode by episode.
+    #
+    # Searching per episode is the wrong unit for a back catalogue. Measured
+    # 2026-12-07: 323 missing episodes spanned just 28 (series, season) groups
+    # and not one was a lone episode -- 24 were at least 75% missing and most
+    # were a complete season. Old shows are published as packs, and this
+    # library already fills that way: Sonarr's queue held 111 episode records
+    # from 14 torrents. One SeasonSearch therefore replaces up to 25
+    # EpisodeSearches, which is 11x fewer indexer requests for the same
+    # backlog -- and indexer requests are the thing that has gone wrong in
+    # every incident here, at a cost measured in days of bans.
+    #
+    # Below the threshold a pack would re-download episodes already on disk,
+    # so the stragglers are searched individually instead.
+    season_pack_threshold: 0.75
+
     # Which apps to backfill, and the command each one takes.
+    # season_command is optional: movies and albums have no season to group by.
     services:
       - name: sonarr
         command: EpisodeSearch
         payload_key: episodeIds
+        season_command: SeasonSearch
       - name: radarr
         command: MoviesSearch
         payload_key: movieIds

@@ -17,7 +17,8 @@ import unittest
 from jinja2 import Environment, FileSystemLoader
 
 SERVICES = [
-    {"name": "sonarr", "command": "EpisodeSearch", "payload_key": "episodeIds"},
+    {"name": "sonarr", "command": "EpisodeSearch", "payload_key": "episodeIds",
+     "season_command": "SeasonSearch"},
     {"name": "radarr", "command": "MoviesSearch", "payload_key": "movieIds"},
 ]
 
@@ -68,6 +69,7 @@ class BackfillTest(unittest.TestCase):
             "blocklist_min_age_hours": 24, "max_active_torrents": 25,
             "max_stalled_ratio": 0.5, "max_packet_loss_pct": 10,
             "max_rtt_ms": 1500, "probe_target": "1.1.1.1", "backoff_hours": 6,
+            "season_pack_threshold": 0.75,
             "services": SERVICES,
         }
         rendered = env.get_template("frey-media-backfill.py.j2").render(
@@ -115,9 +117,29 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
     def respond(self, service, endpoint, body):
         (self.fixtures / f"{service}__{self.key(endpoint)}.json").write_text(json.dumps(body))
 
-    def set_wanted(self, service, ids):
+    def set_wanted(self, service, ids, season=None, season_total=100):
+        """Wanted episodes, and how complete their season is.
+
+        By default each episode sits in a season of its own with 100 aired
+        episodes, so the missing fraction stays far below the pack threshold
+        and the per-episode path is exercised. Pass `season` to put them all
+        in one season and `season_total` to control its completeness, which is
+        what selects the season-pack path.
+        """
+        records = []
+        seasons = {}
+        for n, i in enumerate(ids):
+            number = season if season is not None else n + 1
+            records.append({"id": i, "seriesId": 1, "seasonNumber": number,
+                            "episodeNumber": n + 1})
+            seasons[number] = season_total
         self.respond(service, "wanted/missing",
-                     {"totalRecords": len(ids), "records": [{"id": i} for i in ids]})
+                     {"totalRecords": len(records), "records": records})
+        self.respond(service, "series", [{
+            "id": 1, "title": "Test Show",
+            "seasons": [{"seasonNumber": k,
+                         "statistics": {"episodeCount": v, "totalEpisodeCount": v}}
+                        for k, v in sorted(seasons.items())]}])
 
     def set_queue(self, service, ids, stalled=0, download_id=None):
         """One torrent per id by default; pass download_id to share one.
@@ -146,17 +168,26 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         return subprocess.run([str(self.script), verb], env=self.env,
                               capture_output=True, text=True)
 
-    def searches(self):
-        """Every search command POSTed, as (service, [ids])."""
+    def commands(self):
+        """Every search command POSTed, as (service, payload)."""
         if not self.calls.exists():
             return []
         out = []
         for line in self.calls.read_text().splitlines():
             service, body = line.split("\t", 1)
-            payload = json.loads(body)
-            ids = payload.get("episodeIds") or payload.get("movieIds") or []
-            out.append((service, ids))
+            out.append((service, json.loads(body)))
         return out
+
+    def searches(self):
+        """Every per-item search, as (service, [ids])."""
+        return [(service, payload.get("episodeIds") or payload.get("movieIds") or [])
+                for service, payload in self.commands()
+                if payload.get("name") in ("EpisodeSearch", "MoviesSearch")]
+
+    def season_searches(self):
+        """Every season search, as (seriesId, seasonNumber)."""
+        return [(p.get("seriesId"), p.get("seasonNumber"))
+                for _, p in self.commands() if p.get("name") == "SeasonSearch"]
 
     def searched_ids(self, service=None):
         return [i for s, ids in self.searches() if service in (None, s) for i in ids]
@@ -387,6 +418,75 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         self.set_wanted("sonarr", list(range(1, 201)))
         self.run_backfill()
         self.assertEqual(len(self.searched_ids()), 3)
+
+    def test_a_mostly_missing_season_is_searched_as_one_pack(self):
+        """The whole point. Measured 2026-12-07: 323 missing episodes spanned
+        28 (series, season) groups, 24 of them at least 75% missing and most
+        complete seasons. One SeasonSearch replaces up to 25 EpisodeSearches,
+        which is 11x fewer indexer requests for the same backlog - and indexer
+        requests are what has gone wrong in every incident here."""
+        self.set_wanted("sonarr", list(range(1, 14)), season=3, season_total=13)
+        self.set_wanted("radarr", [])
+        self.run_backfill()
+        self.assertEqual(self.season_searches(), [(1, 3)])
+        self.assertEqual(self.searches(), [], "no per-episode search for a pack")
+
+    def test_a_nearly_complete_season_is_searched_per_episode(self):
+        """Below the threshold a pack would re-download episodes already on
+        disk, so only the stragglers are asked for."""
+        self.set_wanted("sonarr", [41, 42], season=2, season_total=20)
+        self.set_wanted("radarr", [])
+        self.run_backfill()
+        self.assertEqual(self.season_searches(), [])
+        self.assertEqual(sorted(self.searched_ids("sonarr")), [41, 42])
+
+    def test_a_season_pack_costs_one_slot_not_one_per_episode(self):
+        """Three whole seasons fit in a run that allows three items, and
+        between them they cover every missing episode."""
+        records, seasons = [], {}
+        for season in (1, 2, 3):
+            for n in range(10):
+                records.append({"id": season * 100 + n, "seriesId": 1,
+                                "seasonNumber": season, "episodeNumber": n + 1})
+            seasons[season] = 10
+        self.respond("sonarr", "wanted/missing",
+                     {"totalRecords": len(records), "records": records})
+        self.respond("sonarr", "series", [{
+            "id": 1, "title": "Test Show",
+            "seasons": [{"seasonNumber": k, "statistics": {"episodeCount": v}}
+                        for k, v in seasons.items()]}])
+        self.set_wanted("radarr", [])
+        self.run_backfill()
+        self.assertEqual(sorted(self.season_searches()), [(1, 1), (1, 2), (1, 3)])
+
+    def test_a_searched_season_is_not_searched_again_next_run(self):
+        """The schedule is keyed on the season, not its episodes."""
+        self.set_wanted("sonarr", list(range(1, 14)), season=3, season_total=13)
+        self.set_wanted("radarr", [])
+        self.run_backfill()
+        self.assertEqual(len(self.season_searches()), 1)
+        self.calls.unlink()
+        self.run_backfill()
+        self.assertEqual(self.season_searches(), [])
+        self.assertEqual(self.searches(), [])
+
+    def test_episodes_already_downloading_do_not_justify_a_pack(self):
+        """Most of the season is already coming, so asking for a pack would
+        duplicate it. Only what is genuinely absent is searched."""
+        self.set_wanted("sonarr", list(range(1, 14)), season=3, season_total=13)
+        self.set_queue("sonarr", list(range(1, 12)))
+        self.set_wanted("radarr", [])
+        self.run_backfill()
+        self.assertEqual(self.season_searches(), [])
+        self.assertEqual(sorted(self.searched_ids("sonarr")), [12, 13])
+
+    def test_movies_are_never_grouped_into_seasons(self):
+        """Radarr has no season_command: a movie has no season to group by."""
+        self.set_wanted("sonarr", [])
+        self.set_wanted("radarr", [50, 51])
+        self.run_backfill()
+        self.assertEqual(self.season_searches(), [])
+        self.assertEqual(sorted(self.searched_ids("radarr")), [50, 51])
 
     def test_an_item_already_downloading_is_not_searched(self):
         """Or it grabs a second release for the same episode."""

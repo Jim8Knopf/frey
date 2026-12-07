@@ -101,6 +101,7 @@ MAX_RELEASES = {{ media_acquisition.backfill.max_blocklist_releases_per_run }}
 RESEARCH_AFTER = {{ media_acquisition.backfill.research_after_hours }} * 3600
 BLOCKLIST_MIN_AGE = {{ media_acquisition.backfill.blocklist_min_age_hours }} * 3600
 MAX_TORRENTS = {{ media_acquisition.backfill.max_active_torrents }}
+SEASON_PACK_THRESHOLD = {{ media_acquisition.backfill.season_pack_threshold }}
 MAX_STALLED_RATIO = {{ media_acquisition.backfill.max_stalled_ratio }}
 MAX_LOSS_PCT = {{ media_acquisition.backfill.max_packet_loss_pct }}
 MAX_RTT_MS = {{ media_acquisition.backfill.max_rtt_ms }}
@@ -114,7 +115,8 @@ SERVICES = [
 {% if media_acquisition.services[s.name].enabled | bool %}
     {'name': '{{ s.name }}', 'port': {{ media_acquisition.services[s.name].port }},
      'api': '{{ media_acquisition.services[s.name].api_version }}',
-     'command': '{{ s.command }}', 'payload_key': '{{ s.payload_key }}'},
+     'command': '{{ s.command }}', 'payload_key': '{{ s.payload_key }}',
+     'season_command': {% if s.season_command is defined %}'{{ s.season_command }}'{% else %}None{% endif %}},
 {% endif %}
 {% endfor %}
 ]
@@ -379,12 +381,33 @@ def save_state(state):
 # Choosing what to search
 # -----------------------------------------------------------------------------
 
-def wanted_ids(service):
+def wanted_items(service):
     data = app_request(service['name'], service['port'], service['api'],
                        'wanted/missing?pageSize=1000&includeSeries=false&monitored=true')
     if not isinstance(data, dict):
         return None
-    return [record['id'] for record in (data.get('records') or []) if record.get('id')]
+    return [record for record in (data.get('records') or []) if record.get('id')]
+
+
+def season_totals(service):
+    """(seriesId, seasonNumber) -> how many episodes have aired.
+
+    One call for the whole library rather than one per series. `episodeCount`
+    is the aired count, which is the honest denominator: wanted/missing only
+    ever reports episodes that have aired, so comparing against
+    totalEpisodeCount would make a season with unaired episodes look less
+    complete than it is and send a season pack after it too early.
+    """
+    data = app_request(service['name'], service['port'], service['api'], 'series')
+    if not isinstance(data, list):
+        return {}
+    totals = {}
+    for show in data:
+        for season in show.get('seasons') or []:
+            stats = season.get('statistics') or {}
+            count = stats.get('episodeCount') or stats.get('totalEpisodeCount') or 0
+            totals[(show.get('id'), season.get('seasonNumber'))] = count
+    return totals
 
 
 def queued_ids(service):
@@ -401,26 +424,79 @@ def queued_ids(service):
     return found
 
 
-def due_for_search(service, ids, queued, state, now):
-    """Never-searched first, then longest-ago, so everything gets a turn.
+def plan_work(service, items, queued, state, now, totals):
+    """What to search next, as whole seasons where that is the right unit.
 
-    Oldest-attempt-first is what makes the promise "everything requested is
-    eventually searched" true rather than aspirational: without it the first
-    page of the backlog is searched forever and Merlin's 65 episodes, which
-    had never been searched once, would stay at zero.
+    Searching per EPISODE is the wrong unit for a back catalogue. Measured
+    2026-12-07, 323 missing episodes spanned just 28 (series, season) groups
+    and NOT ONE of them was a lone episode: 24 were at least 75% missing and
+    most were a complete season. Old shows are published as season packs, and
+    this library already fills that way -- Sonarr's queue held 111 episode
+    records from 14 torrents.
+
+    So one SeasonSearch replaces up to 25 EpisodeSearches. That is 11x fewer
+    indexer requests for the same backlog, which matters more than speed here:
+    every failure in this stack's history came from an indexer request going
+    wrong, and the ban it earns is measured in days.
+
+    A season is only searched as a pack once it is SEASON_PACK_THRESHOLD
+    missing. Below that, grabbing a pack re-downloads episodes already on
+    disk, so the stragglers are searched individually instead.
+
+    Returns work units, each costing one slot:
+      ('season', payload, keys, label)   one SeasonSearch
+      ('episodes', payload, keys, label) one EpisodeSearch for several ids
     """
     prefix = service['name'] + ':'
-    due = []
-    for item in ids:
-        if item in queued:
-            # Already coming. Searching it again would grab a second release
-            # for the same episode.
-            continue
-        last = state['last_search'].get(prefix + str(item), 0)
-        if now - last >= RESEARCH_AFTER:
-            due.append((last, item))
-    due.sort()
-    return [item for _, item in due]
+    pending = [item for item in items if item['id'] not in queued]
+
+    def due(key):
+        return now - state['last_search'].get(prefix + key, 0) >= RESEARCH_AFTER
+
+    def age(key):
+        return state['last_search'].get(prefix + key, 0)
+
+    units = []
+    if service.get('season_command'):
+        groups = {}
+        for item in pending:
+            series, season = item.get('seriesId'), item.get('seasonNumber')
+            if series is None or season is None:
+                continue
+            groups.setdefault((series, season), []).append(item['id'])
+        for (series, season), ids in groups.items():
+            total = totals.get((series, season)) or 0
+            key = 's%s-%s' % (series, season)
+            if total and (len(ids) / float(total)) >= SEASON_PACK_THRESHOLD:
+                if due(key):
+                    units.append((age(key), 'season',
+                                  {'name': service['season_command'],
+                                   'seriesId': series, 'seasonNumber': season},
+                                  [key],
+                                  'season %s of series %s (%d episodes)'
+                                  % (season, series, len(ids))))
+                continue
+            # Too complete for a pack: search what is actually missing.
+            straggler = [i for i in ids if due(str(i))]
+            if straggler:
+                units.append((min(age(str(i)) for i in straggler), 'episodes',
+                              {'name': service['command'],
+                               service['payload_key']: straggler},
+                              [str(i) for i in straggler],
+                              '%d episode(s) of series %s season %s'
+                              % (len(straggler), series, season)))
+    else:
+        # Movies and albums have no season to group by.
+        ids = [item['id'] for item in pending if due(str(item['id']))]
+        for item in ids[:MAX_SEARCHES]:
+            units.append((age(str(item)), 'episodes',
+                          {'name': service['command'],
+                           service['payload_key']: [item]},
+                          [str(item)], 'item %s' % item))
+
+    # Never-searched first, then longest-ago, so everything gets a turn.
+    units.sort(key=lambda unit: unit[0])
+    return [unit[1:] for unit in units]
 
 
 def prune_state(state, seen_keys):
@@ -564,18 +640,26 @@ def run(apply_changes=True):
     per_service = []
     seen_keys = set()
     for service in SERVICES:
-        ids = wanted_ids(service)
-        if ids is None:
+        items = wanted_items(service)
+        if items is None:
             continue
         queued = queued_ids(service)
-        totals['wanted'] += len(ids)
-        totals['not_queued'] += len([i for i in ids if i not in queued])
-        seen_keys.update(service['name'] + ':' + str(i) for i in ids)
-        per_service.append((service, ids, queued))
+        totals['wanted'] += len(items)
+        totals['not_queued'] += len([i for i in items if i['id'] not in queued])
+        # Both key shapes are live for an episode: it may be searched as part
+        # of its season now and individually later as the season fills in, so
+        # pruning must recognise either or the schedule is silently reset.
+        for item in items:
+            seen_keys.add(service['name'] + ':' + str(item['id']))
+            if item.get('seriesId') is not None and item.get('seasonNumber') is not None:
+                seen_keys.add('%ss%s-%s' % (service['name'] + ':',
+                                            item['seriesId'], item['seasonNumber']))
+        per_service.append((service, items, queued,
+                            season_totals(service) if service.get('season_command') else {}))
 
     searched = released = 0
     if reason is None:
-        for service, ids, queued in per_service:
+        for service, items, queued, totals_by_season in per_service:
             complaints = indexer_health_complaints(service)
             if complaints:
                 reason = 'indexer-health'
@@ -594,23 +678,26 @@ def run(apply_changes=True):
                 reason = 'queue-full'
                 break
 
-            due = due_for_search(service, ids, queued, state, now)
-            batch = due[:MAX_SEARCHES - searched]
-            if batch and apply_changes:
+            plan = plan_work(service, items, queued, state, now, totals_by_season)
+            batch = plan[:MAX_SEARCHES - searched]
+            if batch and not apply_changes:
+                searched += len(batch)
+            for kind, payload, keys, label in (batch if apply_changes else []):
                 sent = app_request(service['name'], service['port'], service['api'], 'command',
-                                   method='POST',
-                                   payload={'name': service['command'], service['payload_key']: batch})
+                                   method='POST', payload=payload)
                 if sent is None:
                     reason = 'error'
                     break
-                for item in batch:
-                    state['last_search'][service['name'] + ':' + str(item)] = now
-                searched += len(batch)
-                log('%s: searching %d of %d wanted (%d never searched)'
-                    % (service['name'], len(batch), len(ids),
-                       len([i for i in due if state['last_search'].get(service['name'] + ':' + str(i), 0) == 0])))
-            elif batch:
-                searched += len(batch)
+                for key in keys:
+                    state['last_search'][service['name'] + ':' + key] = now
+                searched += 1
+                log('%s: searching %s (%d wanted, %d not downloading)'
+                    % (service['name'], label, len(items),
+                       len([i for i in items if i['id'] not in queued])))
+                if searched >= MAX_SEARCHES:
+                    break
+            if reason == 'error':
+                break
             if apply_changes and released < MAX_RELEASES:
                 released += release_blocklist(service, now, MAX_RELEASES - released)
             if searched >= MAX_SEARCHES:

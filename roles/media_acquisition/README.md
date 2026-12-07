@@ -742,13 +742,40 @@ correct outcome:
 | `queue-full` | piling work onto a client that is already stalling turns downloads into Cleanuparr reaps, and reaps into an exhausted blocklist. Counted in **torrents** (`max_active_torrents`), never in queue records — an *arr queue is per *episode*, and Sonarr was measured reporting 111 records for 14 torrents, so a record-based cap throttles TV at roughly an eighth of its intended value |
 | `backoff` | a ban appearing right after our own searches means the gate judged the link wrong. Back off 6h, doubling to 24h |
 
+**It searches whole seasons, not episodes, and that is the single biggest
+lever.** Searching per episode is the wrong unit for a back catalogue.
+Measured 2026-12-07: 323 missing episodes spanned just **28 (series, season)
+groups**, and *not one* was a lone episode — 24 of the 28 were at least 75%
+missing and most were a complete season (Scrubs S1–S8, Merlin S1–S5 entire).
+
+| | per episode | per season |
+| --- | --- | --- |
+| indexer requests for that backlog | 323 | **28** (−91%) |
+| runs at three a time | 108 | **10** |
+| episodes per successful grab | 1 | **10–25** |
+| torrents added to the client | up to 323 | 28 |
+
+Fewer requests matter more than speed here: every incident in this file came
+from an indexer request going wrong, and the ban it earns is measured in days.
+It also matches how the content exists — old shows are published as packs, and
+this library already fills that way, with Sonarr's queue holding 111 episode
+records from just 14 torrents. And fewer, larger torrents mean less stall
+pressure, so fewer Cleanuparr reaps and less blocklist exhaustion.
+
+A season becomes a pack search once `season_pack_threshold` (0.75) of it is
+missing. Below that a pack would re-download episodes already on disk, so the
+stragglers are searched individually. Episodes already in the download client
+do not count toward the fraction — if most of a season is already coming, a
+pack would only duplicate it. Movies and albums have no `season_command` and
+are always searched per item.
+
 **Everything wanted eventually gets a turn.** Selection is
 never-searched-first, then longest-ago, with a one-week re-search window — so
 the backlog rotates instead of the first page being searched forever, which is
 the only reason "everything requested is eventually searched" is true rather
-than aspirational. Items already in the download client are skipped, or a
-second release gets grabbed for the same episode. At three an hour a 450-item
-backlog clears in about three days.
+than aspirational. The schedule is keyed on whatever was actually searched: a
+season pack marks the *season*, so it is not re-requested episode by episode
+next run.
 
 **It also releases old blocklist entries**, because otherwise "everything
 requested gets downloaded" is false by construction. Every one of the 104
