@@ -5,7 +5,8 @@ shared inference service, renaming it, and the specific technologies asked
 about: llama.cpp, speculative decoding, image recognition, a Pi coding agent,
 Unsloth, Strata, and whether Qwen still has the right models.
 
-Web-sourced facts were checked on 2026-11-07 and are dated below. Performance
+Web-sourced facts were checked on 2026-11-07 and are dated below; §11 and
+§11c were rewritten on 2026-12-07 and carry their own date. Performance
 figures labelled *estimate* are derived from this repo's own two measurements,
 not from new runs on Frey. Nothing here has been deployed.
 
@@ -485,45 +486,146 @@ this wrong.
   specifies, and what `docs/CAMPAIGN_AGENT_EVALUATION.md` found Hermes does not
   provide by default (*"its default terminal runs on the host"*).
 
-## 11. Strata
+## 11. Strata — two unrelated projects share the name
 
-**Disambiguation first:** this evaluates **Klavis AI's Strata** (YC P25), an
-open-source MCP server providing *progressive tool discovery*. There is also an
-unrelated "Strata Identity" enterprise SSO product; given Frey already runs
-Authelia and LLDAP, that one is both irrelevant and the wrong scale. If you
-meant something else by Strata, say so and this section needs redoing.
+**Rewritten 2026-12-07.** This section as first written evaluated Klavis AI's
+Strata, and closed by saying *"If you meant something else by Strata, say so and
+this section needs redoing."* Something else was meant. Both are covered below;
+facts about the engine were read off the repository and its release assets on
+2026-12-07.
 
-**What it does.** Instead of flooding an agent's context with hundreds of tool
-definitions, Strata exposes tools in stages — categories first ("Pull
-Requests", "Issues"), then the specific actions inside a chosen category. It
-reports **+15.2% pass@1 over the official GitHub MCP server**, and the claimed
-mechanism is sound: revealing tool detail only as intent narrows prevents the
-hallucination that happens when a model picks among dozens of similar-looking
-functions.
+### 11a. Strata the inference engine — `Niko1221/Strata`
 
-**Verdict: not now.** The reasoning is about fit, not quality:
+An MIT-licensed C++ local inference engine with a desktop app and a
+`strata` CLI, exposing OpenAI- and Anthropic-compatible APIs. 53.8k stars,
+created 2026-09-24, last pushed 2026-12-05 — real and very active. Its pitch is
+the same one Frey already acts on: big models, local, no cloud and no account.
 
-- **It solves a problem Frey does not have.** `roles/campaign_ai/README.md`:
-  *"No agent tools or MCP servers are enabled."* Tool overload begins somewhere
-  north of twenty tools. Frey has zero. Adopting a tool router before having
-  tools is pure complexity.
-- **The benchmark does not transfer.** +15.2% pass@1 was measured against
-  GitHub's MCP server with a capable model. On a 4B, the bottleneck is not tool
-  *discovery* but tool-calling reliability and the minutes of prompt processing
-  each extra discovery round-trip costs. Progressive discovery means **more
-  turns**, and on this hardware every turn is expensive — it could plausibly be
-  net negative here.
-- **Offline-first cuts against it.** Klavis is a hosted platform with a
-  self-hostable server. `CLAUDE.md` is explicit that nothing below the Pi may
-  depend on internet, and FreyHub must serve clients fully with no uplink. Any
-  adoption must be the fully self-hosted path, pinned, with its network
-  reachability verified when parked off-grid.
+**Verdict: it cannot run on Frey, and this is not a porting gap.**
 
-**Revisit when** a local agent exists, has more than roughly twenty tools, and
-a model that can reliably call them — which on current Pi hardware is not
-foreseeable. Its *design lesson* is worth stealing immediately though, and for
-free: when the assistant eventually gets tools, expose few, and expose them in
-stages.
+| What was checked | Finding |
+| --- | --- |
+| Release `v0.2.28` engine artifacts | `windows-x64-setup.exe`, `linux-x86_64.AppImage`, `macos-arm64.dmg`. **No Linux ARM64 engine or app.** |
+| `strata-control-*-linux-aarch64.tar.gz` | Exists, but Control is the orchestrator, not the engine. `docs/INSTALL.md`: *"NVIDIA DGX Spark (Linux ARM64) … there is no desktop app for ARM64 Linux."* |
+| Backends built in CI (`.github/workflows/backends.yml`) | **CUDA 12.9/13.0, HIP (ROCm 7.2), SYCL (oneAPI), Metal.** There is no CPU backend. |
+| Supported hardware table | RTX 20–50, Radeon RX 6800–9070, Intel Arc, Apple Silicon M1+, Ryzen AI Max (Strix Halo), DGX Spark. Minimum 4–6 GB of GPU memory. |
+
+Every supported target is a discrete GPU or a unified-memory APU. The Pi 5 has
+none of CUDA, HIP, SYCL or Metal, so there is no backend for it to select — and
+the engine's own differentiators (`DISJOINT_EXPERT_CACHE.md`, `EXPERTDEC.md`,
+"fit to your card", draft layers) are GPU scheduling techniques. Strata is a
+better *llama.cpp for people with a graphics card*, which Frey is not.
+
+**The arithmetic that closes it regardless of backend.** Generation here is
+memory-bandwidth-bound: §1 measured ~7.9 GB/s of effective weight-read
+throughput against the Pi 5's ~17 GB/s theoretical LPDDR4X ceiling. A runtime
+can change how many bytes are read per token — which is exactly what the move to
+an 8B-A1B MoE already bought, ~1.9× on real agent work — but it cannot change
+the bus. No inference engine is a fix for this hardware.
+
+**Where it would genuinely fit.** On a *different* machine. Strata serves an
+OpenAI-compatible `/v1` and lists Hermes Agent among its clients, so a GPU box —
+in the van or at home over Tailscale — would drop straight into Open WebUI as a
+second connection (§11c.1). If the hardware question in §11c.6 is ever answered
+"yes", Strata is a credible choice of server for it. Pin a release, as with
+every image here.
+
+### 11b. Strata the MCP tool router — Klavis AI (YC P25)
+
+Progressive tool discovery: categories first, then actions, then the full
+parameter schema only for the action chosen. Reported +15.2% pass@1 over
+GitHub's own MCP server.
+
+**Verdict: still not now, but the reason has moved.** The original reason was
+that Frey had zero tools. That is no longer true — the broker has read verbs and
+propose-only writes, and the assistant at `assistant.hub.frey` writes the notes
+space. The reason now is cost shape: **progressive discovery trades prompt size
+for extra turns, and on this box a turn is the expensive unit.** Prefill runs at
+~19 tok/s and is the compute-bound axis, so a discovery round-trip costs more
+than the schema bytes it saves.
+
+Its design lesson still applies and is still free — expose few tools, in
+stages — but implement it as a *static* trim of the prompt rather than a second
+service. Hermes's prompt was 69% tool schemas, and `-t file` cut it 12.8K → 4.1K
+tokens with no extra turns. That is the same win without the round-trip.
+
+**Revisit when** a model that calls tools reliably is reachable, which on this
+hardware means §11c.6 happened.
+
+## 11c. What would make a local assistant realistic
+
+In value order, measured against `LOCAL_AI_RIGHTSIZING.md`'s finding: the
+hardware is adequate for what it is, the *workload* was wrong, and the honest
+niche is **parked, off-grid, no uplink**.
+
+1. **Prefer a frontier model when there is an uplink; keep the local one as the
+   floor.** Open WebUI supports several OpenAI-compatible connections at once,
+   so the same window can offer both and the user picks. This is the only change
+   that makes the assistant feel realistic *today*, and it costs no RAM. It does
+   not breach `CLAUDE.md`'s no-internet rule: the local model remains the
+   fallback, so losing the uplink degrades the assistant instead of removing it.
+   **Trap:** Open WebUI's PersistentConfig seeds the database from the
+   environment on first run only — adding `OPENAI_API_BASE_URLS` to the compose
+   file later does nothing. Configure it in the admin UI, or seed the DB.
+
+2. **Shrink the job to what ~8 tok/s does well.** Classify, extract, route,
+   summarise and draft — `LOCAL_AI_AGENT_PLAN.md` §2 already states this as
+   policy ("the model classifies, it does not invent"). These are the shapes
+   where a slow model is still correct and still useful, and where the 2-minute
+   turn that killed conversational use does not matter because nobody is
+   waiting.
+
+3. **Add a small model beside the big one rather than replacing it.** A
+   230M-class model (LFM2.5-230M is reported at ~42 tok/s on a Pi 5 in under
+   1 GB) handles item 2's traffic at interactive speed, leaving the 8B MoE for
+   the few questions that need it. `llama-swap` or a second `llama-server` is
+   the mechanism; §12.6 already has this on the list.
+
+4. **Spend effort on prefill, not generation.** Prefill is what makes a turn
+   feel slow and is the axis that degrades — 19 tok/s falling to 12 once the
+   weights were swapping. Shorter system prompts, fewer tools, and a prompt
+   prefix stable enough for `--cache-reuse` to hit are worth more than any
+   runtime change. `f_sim_best 1.000` after rightsizing is the target to
+   protect.
+
+5. **Non-chat local AI the Pi is actually good at.** Both are latency-tolerant
+   and neither competes for the model slot in a way a human notices:
+   - **Voice notes.** `whisper.cpp` at base/small runs faster than realtime on
+     four A76 cores. "Talk at the van, find it written in the notes" is a
+     feature a phone's cloud transcription cannot do with no uplink.
+   - **Semantic search over the notes.** A 100–300M embedding model plus a
+     vector index, built once and queried cheaply. For most real van questions
+     — *where did I write down the gas bottle fitting?* — retrieval beats
+     generation outright, and §13 already suspected retrieval should land before
+     any model upgrade.
+
+6. **Different hardware, if "realistic" means conversational.** Generation
+   scales with memory bandwidth, so the gap is arithmetic, not software:
+
+   | Machine | Memory bandwidth | Relative to Pi 5 |
+   | --- | --- | --- |
+   | Pi 5 (LPDDR4X) | ~17 GB/s theoretical, **~7.9 measured effective** | 1× |
+   | Apple M4 | ~120 GB/s | ~7× |
+   | Ryzen AI Max 395 "Strix Halo" | ~256 GB/s | ~15× |
+   | Apple M4 Pro | ~273 GB/s | ~16× |
+
+   Van power is the deciding term, not price: the Pi idles at a few watts, a
+   Strix Halo mini PC draws 60–120 W under load, and an M4 Mac mini sits near
+   4 W idle with a ~65 W peak — the only one of the three with a duty cycle a
+   battery bank tolerates. Such a box would be an *appliance that can be
+   switched off*, reached over `frey_proxy`; the Pi stays the gateway, because
+   `CLAUDE.md`'s constraint is about the gateway and nothing else.
+
+7. **Not worth doing, with the reason.**
+   - *A bigger model on the Pi.* Measured: RAM residency and bandwidth bind, not
+     capability (§1, `LOCAL_AI_RIGHTSIZING.md`).
+   - *A second slot.* Measured at 0.59 tok/s. `parallel_slots: 1` is correct.
+   - *llama.cpp's Vulkan backend on VideoCore VII.* Reasoning, not measurement:
+     the GPU shares the same LPDDR4X bus, so the generation ceiling is
+     unchanged, and it has nothing like a discrete GPU's matmul throughput to
+     offer prefill.
+   - *Fine-tuning.* §7 already settled this; retrieval is the cheaper route to
+     domain knowledge.
 
 ## 12. Recommended order of work
 
@@ -554,7 +656,8 @@ after is optimisation.
    threads, recording acceptance rate. Keep it only if it clears ~1.4× on real
    prompts without hurting gateway responsiveness.
 
-Not recommended: a Pi coding agent, Strata, Unsloth fine-tuning, Qwen3.5-9B as
+Not recommended: a Pi coding agent, either Strata (§11), Unsloth fine-tuning,
+Qwen3.5-9B as
 the interactive default.
 
 Per `CLAUDE.md`, the acceptance test for each step is a second run reporting
@@ -603,3 +706,15 @@ Checked 2026-11-07.
   [Launch HN: Strata (YC P25)](https://news.ycombinator.com/item?id=45347914)
 - [MÖVE: A Holistic LLM Benchmark for the German Public Sector](https://arxiv.org/pdf/2606.13111)
 - [Best Small LLMs to Run Locally (2026)](https://codersera.com/blog/best-small-llms-to-run-locally-a-comprehensive-guide/)
+
+Added 2026-12-07, for §11 and §11c.
+
+- [Niko1221/Strata](https://github.com/Niko1221/Strata) ·
+  [README hardware table](https://github.com/Niko1221/Strata/blob/HEAD/README.md) ·
+  [docs/INSTALL.md](https://github.com/Niko1221/Strata/blob/HEAD/docs/INSTALL.md) ·
+  [.github/workflows/backends.yml](https://github.com/Niko1221/Strata/blob/HEAD/.github/workflows/backends.yml)
+  (the backend list: CUDA, HIP, SYCL, Metal — no CPU target)
+- [Local LLM benchmarks on a Pi 5, mini PC, Mac or GPU (PocketClaw)](https://pocketclaw.dev/guides/local-llms-benchmark-2026)
+- [Raspberry Pi 5 for Local AI in 2026: LFM2.5-230M at 42 tok/s](https://runaihome.com/blog/raspberry-pi-5-local-ai-lfm25-2026/)
+- [Raspberry Pi 5 LLM Guide: which models fit and how fast](https://localaimaster.com/blog/llm-raspberry-pi-5)
+- [MCP Progressive Disclosure: save tokens, retrieve schemas (Solo.io)](https://www.solo.io/blog/mcp-progressive-disclosure)
