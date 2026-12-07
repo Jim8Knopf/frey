@@ -421,6 +421,21 @@ services:
       # Gluetun's own DNS-over-TLS, so lookups do not leak to the venue's
       # resolver. It does not affect FreyHub clients - only this namespace.
       - DOT=on
+      # MORE THAN ONE UPSTREAM, because one is a single point of failure on a
+      # link like this one. Gluetun defaults to cloudflare alone, and measured
+      # 2026-12-07 that lost 7 of 20 uncached lookups inside the tunnel - a
+      # 35% failure rate, with the journal full of
+      # "renewing dead connection: running TLS handshake with 1.1.1.1:853 ...
+      # read: connection reset by peer".
+      #
+      # A DoT handshake is the fragile part: it needs a TLS round trip over a
+      # tunnel whose RTT floor is ~900ms from here, and a reset means the
+      # lookup simply fails. An *arr search resolves five to seven indexer
+      # hostnames, so at 35% per lookup it is ~90% certain at least one fails
+      # -- and a failed lookup is a "failed indexer", which returns no
+      # results and earns an escalating ban. That is why searches were
+      # finding nothing while every indexer site answered fine from the host.
+      - DNS_UPSTREAM_RESOLVERS={{ media_acquisition.vpn.dns_upstreams }}
       - HEALTH_VPN_DURATION_INITIAL=30s
       # Health targets as IP literals, never hostnames. Gluetun's own
       # defaults here are cloudflare.com:443,github.com:443, which makes

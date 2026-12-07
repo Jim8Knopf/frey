@@ -75,6 +75,14 @@ media_acquisition:
   vpn:
     enabled: "{{ media_vpn.enabled | bool }}"
     container_name: gluetun
+    # Gluetun's DNS-over-TLS upstreams, and there is more than one on purpose.
+    # Its default is cloudflare alone, which lost 35% of uncached lookups
+    # inside the tunnel when measured on 2026-12-07 (TLS handshakes to
+    # 1.1.1.1:853 reset repeatedly on a ~900ms-RTT exit). Every failed lookup
+    # reads to an *arr as a failed indexer, so searches returned nothing and
+    # indexers earned escalating bans while the sites answered fine from the
+    # host. Three independent providers mean a reset is retried elsewhere.
+    dns_upstreams: cloudflare,quad9,google
     hostname: gluetun
     image: "qmcgaw/gluetun:{{ media_versions.gluetun }}"
     mem_limit: 512m
