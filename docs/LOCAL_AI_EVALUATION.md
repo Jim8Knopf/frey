@@ -554,14 +554,48 @@ hardware means §11c.6 happened.
 
 ## 11c. What would make a local assistant realistic
 
-In value order, measured against `LOCAL_AI_RIGHTSIZING.md`'s finding: the
-hardware is adequate for what it is, the *workload* was wrong, and the honest
-niche is **parked, off-grid, no uplink**.
+**Measured on the live host 2026-12-07, before recommending anything — and the
+measurement reorders the list below.** `LOCAL_AI_RIGHTSIZING.md` closed on
+2026-11-19 with *"run it as a tool that is picked up when the uplink is gone."*
+Seventeen days later, with Open WebUI deployed as a proper chat harness, the
+follow-through datum is in:
+
+| Reading | Value |
+| --- | --- |
+| `launch_slot_` in `frey-local-ai-model`'s **entire log** | **0** — the whole log is 10 lines: load, `model loaded`, `listening` |
+| Open WebUI `chat` / `message` rows | **0 / 0**, 1 user. `webui.db` last written 2026-11-20 16:39, the day it was deployed |
+| Container uptime | 2 weeks |
+| `llama-server` Rss / Swap | 3,985 MiB / **1,279 MiB** |
+| Host swap | **2,047 of 2,047 MiB — 100% again** |
+| Host RAM available | 4,797 of 16,218 MiB |
+
+**The model has never answered a single question.** Not "was used and found
+slow" — never queried, by anything, in its entire life. The rightsizing fix held
+for a while (Swap 118 MiB on 2026-11-19) and has since regressed to 1,279 MiB,
+because the host grew around it: `immich_server` 813 MiB, `lidarr` 706 MiB,
+`frey-openwebui` 631 MiB, `immich_postgres` 319 MiB. `llama-server` is the
+largest single consumer *and* the largest holder of swap, and per `CLAUDE.md`
+sustained paging lands on the drive with the open PCIe fault.
+
+**So the honest recommendation is not on this list — it comes first:**
+
+0. **Test the premise before improving anything.** The model is loaded, warm and
+   listening right now, and has never been asked anything. Ten minutes at
+   `chat.hub.frey` settles a question that eleven days of evaluation could not.
+   Then:
+   - **If it gets reached for** — the items below are the right order of work.
+   - **If it does not** — stop running it on duty. Keep the weights (verified,
+     on the NVMe), keep the role and the config, and start the container on
+     demand when parked off-grid. That reclaims ~4 GiB and ends 1.3 GiB of swap
+     thrash against the faulted drive, for no loss of capability.
+
+   Neither branch requires new hardware or a new runtime. **Do not buy a faster
+   machine to accelerate a service with zero lifetime requests** — that is the
+   most expensive possible way to discover you did not want it.
 
 1. **Prefer a frontier model when there is an uplink; keep the local one as the
    floor.** Open WebUI supports several OpenAI-compatible connections at once,
-   so the same window can offer both and the user picks. This is the only change
-   that makes the assistant feel realistic *today*, and it costs no RAM. It does
+   so the same window can offer both and the user picks. Costs no RAM. It does
    not breach `CLAUDE.md`'s no-internet rule: the local model remains the
    fallback, so losing the uplink degrades the assistant instead of removing it.
    **Trap:** Open WebUI's PersistentConfig seeds the database from the
@@ -575,32 +609,40 @@ niche is **parked, off-grid, no uplink**.
    turn that killed conversational use does not matter because nobody is
    waiting.
 
-3. **Add a small model beside the big one rather than replacing it.** A
-   230M-class model (LFM2.5-230M is reported at ~42 tok/s on a Pi 5 in under
-   1 GB) handles item 2's traffic at interactive speed, leaving the 8B MoE for
-   the few questions that need it. `llama-swap` or a second `llama-server` is
-   the mechanism; §12.6 already has this on the list.
-
-4. **Spend effort on prefill, not generation.** Prefill is what makes a turn
+3. **Spend effort on prefill, not generation.** Prefill is what makes a turn
    feel slow and is the axis that degrades — 19 tok/s falling to 12 once the
-   weights were swapping. Shorter system prompts, fewer tools, and a prompt
-   prefix stable enough for `--cache-reuse` to hit are worth more than any
-   runtime change. `f_sim_best 1.000` after rightsizing is the target to
-   protect.
+   weights were swapping, which is the state the host is in again today. Shorter
+   system prompts, fewer tools, and a prompt prefix stable enough for
+   `--cache-reuse` to hit are worth more than any runtime change.
 
-5. **Non-chat local AI the Pi is actually good at.** Both are latency-tolerant
-   and neither competes for the model slot in a way a human notices:
-   - **Voice notes.** `whisper.cpp` at base/small runs faster than realtime on
-     four A76 cores. "Talk at the van, find it written in the notes" is a
-     feature a phone's cloud transcription cannot do with no uplink.
-   - **Semantic search over the notes.** A 100–300M embedding model plus a
-     vector index, built once and queried cheaply. For most real van questions
-     — *where did I write down the gas bottle fitting?* — retrieval beats
-     generation outright, and §13 already suspected retrieval should land before
-     any model upgrade.
+4. **Voice notes, if dictation is something you would actually do.**
+   `whisper.cpp` at base/small runs faster than realtime on four A76 cores, and
+   "talk at the van, find it written in the notes" is something a phone's cloud
+   transcription cannot do with no uplink. Unlike item 5 this does not depend on
+   there being a corpus.
 
-6. **Different hardware, if "realistic" means conversational.** Generation
-   scales with memory bandwidth, so the gap is arithmetic, not software:
+5. **~~Semantic search over the notes~~ — ruled out by measurement.** The space
+   holds **18 markdown files, 1.3 MB total**, the largest 14 KB. An embedding
+   model and a vector index over eighteen files is slower and worse than `grep`,
+   and SilverBullet already has full-text search. §13's hunch that retrieval
+   should land before a model upgrade was reasonable when written and is simply
+   not true at this corpus size. Revisit above a few thousand notes.
+
+   Related, found while measuring: Open WebUI's RAG is configured with
+   `RAG_EMBEDDING_ENGINE=openai` and `RAG_OPENAI_API_BASE_URL=http://model:8080/v1`,
+   i.e. it would ask the **chat** model to produce embeddings — and
+   `llama-server` is not started with embedding support. Latent, because nobody
+   has used RAG, but it would fail on first use rather than degrade.
+
+6. **A small model beside the big one** — a 230M-class model (LFM2.5-230M is
+   reported at ~42 tok/s on a Pi 5 in under 1 GB) via `llama-swap`, serving
+   item 2's traffic at interactive speed. **Deferred on the same principle
+   `LOCAL_AI_RIGHTSIZING.md` §4 applied to the escalation agent: build it when
+   something concrete asks for it.** Nothing does yet.
+
+7. **Different hardware, only if item 0 came back "yes" and conversational speed
+   is the remaining complaint.** Generation scales with memory bandwidth, so the
+   gap is arithmetic, not software:
 
    | Machine | Memory bandwidth | Relative to Pi 5 |
    | --- | --- | --- |
@@ -616,7 +658,7 @@ niche is **parked, off-grid, no uplink**.
    switched off*, reached over `frey_proxy`; the Pi stays the gateway, because
    `CLAUDE.md`'s constraint is about the gateway and nothing else.
 
-7. **Not worth doing, with the reason.**
+8. **Not worth doing, with the reason.**
    - *A bigger model on the Pi.* Measured: RAM residency and bandwidth bind, not
      capability (§1, `LOCAL_AI_RIGHTSIZING.md`).
    - *A second slot.* Measured at 0.59 tok/s. `parallel_slots: 1` is correct.
@@ -625,7 +667,7 @@ niche is **parked, off-grid, no uplink**.
      unchanged, and it has nothing like a discrete GPU's matmul throughput to
      offer prefill.
    - *Fine-tuning.* §7 already settled this; retrieval is the cheaper route to
-     domain knowledge.
+     domain knowledge — and at 18 notes, so is reading them.
 
 ## 12. Recommended order of work
 
@@ -681,9 +723,10 @@ the benchmarks.
   in `CLAUDE.md` suggests it matters.
 - **The unresolved Cleanuparr OIDC 404** from 2026-11-02 is a prerequisite for
   trusting any claim about identity enforcement on a renamed host.
-- Whether retrieval (plan phase 3) lands before or after the model upgrade.
-  Retrieval over trustworthy notes plus a 4B will beat a 9B guessing from
-  memory, which argues for doing it sooner than the roadmap implies.
+- ~~Whether retrieval (plan phase 3) lands before or after the model upgrade.~~
+  **Answered 2026-12-07: neither.** The notes space holds 18 files totalling
+  1.3 MB, so there is nothing to retrieve over that `grep` does not already
+  cover. See §11c.5.
 
 ## Sources
 
