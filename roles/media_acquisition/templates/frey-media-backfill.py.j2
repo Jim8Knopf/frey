@@ -290,12 +290,22 @@ def indexer_counts():
     return (len(ids - banned), len(ids))
 
 
-# Only these two mean "nothing can search at all". IndexerStatusCheck and
-# IndexerLongTermStatusCheck mean SOME indexer is down, which is the normal
-# state of a public-tracker setup -- measured on this system, Radarr was
-# reporting IndexerLongTermStatusCheck for one tracker while six others
-# worked, and treating that as a blocker would never let the backlog drain.
-FATAL_HEALTH_SOURCES = ('IndexerSearchCheck', 'IndexerRssCheck')
+# The ONLY health source that means this cannot do its job. Three near misses
+# are worth recording, because each would have blocked the backlog forever:
+#
+#   IndexerStatusCheck / IndexerLongTermStatusCheck mean SOME indexer is down,
+#   which is the standing condition of a public-tracker setup -- Radarr and
+#   Lidarr both report it for one dead tracker while six others work.
+#
+#   IndexerRssCheck means no indexer has RSS SYNC enabled, i.e. new releases
+#   will not be grabbed automatically. That is a different capability from
+#   search, and this only ever searches: measured 2026-12-07, Sonarr reported
+#   IndexerRssCheck with six of seven indexers usable and searches working
+#   perfectly well, and the backfill sat refusing with `indexer-health`.
+#
+# frey-media-gate deliberately keeps a wider list, because for revalidation
+# "something is wrong with indexers" is exactly the trigger it wants.
+FATAL_HEALTH_SOURCES = ('IndexerSearchCheck',)
 
 
 def indexer_health_complaints(service):

@@ -312,6 +312,18 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "indexer-health")
 
+    def test_rss_being_unavailable_does_not_block_a_search(self):
+        """IndexerRssCheck means no indexer has RSS sync enabled - new
+        releases will not be grabbed automatically. That is a different
+        capability from search, and this only searches. Measured 2026-12-07:
+        Sonarr reported it with six of seven indexers usable and searches
+        working, and the backfill refused for nothing."""
+        self.respond("sonarr", "health", [
+            {"source": "IndexerRssCheck"},
+            {"source": "IndexerLongTermStatusCheck"}])
+        self.run_backfill()
+        self.assertEqual(len(self.searched_ids()), 3)
+
     def test_some_indexers_down_does_not_block(self):
         """The normal state of a public-tracker setup. Radarr was reporting
         IndexerLongTermStatusCheck for one tracker while six others worked;
