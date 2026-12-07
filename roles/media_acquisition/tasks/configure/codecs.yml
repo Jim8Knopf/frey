@@ -1,0 +1,49 @@
+---
+# ==============================================================================
+# Codec policy for Sonarr and Radarr
+#
+# The Pi 5 has no video ENCODER, so every Jellyfin transcode is software and
+# competes with the gateway for CPU. Which codec a release carries therefore
+# decides whether a play is free or expensive. See media_acquisition.codecs
+# for the scores and the arithmetic behind them.
+#
+# WHY THIS IS HERE AND NOT IN RECYCLARR
+#
+# For the same reason the language policy is not: Recyclarr has to fetch the
+# TRaSH Guides over the uplink before it can do anything, and this Pi lives in
+# a van. Its nightly run had been failing on DNS for as long as the logs went
+# back - recyclarr had no resolver of its own at all until 2026-12-07 - so
+# `profiles.score_overrides` was written down in group_vars and never reached
+# either application. Measured that day: Sonarr had 2 custom formats, both
+# from the language policy, and HEVC and AV1 releases were being accepted as
+# readily as H.264.
+#
+# Even with the resolver fixed, Recyclarr's own config schema in this repo is
+# stale (it names include templates that no longer exist), so this does not
+# wait on it. Everything below talks only to the two containers and works with
+# the uplink down, which is the normal case.
+# ==============================================================================
+
+- name: Apply the codec policy to each Servarr application that scores releases
+  ansible.builtin.include_tasks:
+    file: arr_codecs.yml
+    # See configure/main.yml: included tasks do not inherit the include's
+    # tags without apply:.
+    apply:
+      tags:
+        - media
+        - media_acquisition
+        - media_config
+  # The same selector as the language policy: the applications that score
+  # releases at all are exactly the ones a codec preference means anything to.
+  loop: >-
+    {{
+      media_acquisition.services | dict2items
+      | selectattr('value.enabled', 'truthy')
+      | selectattr('value.language_scoring', 'defined')
+      | selectattr('value.language_scoring', 'truthy')
+      | list
+    }}
+  loop_control:
+    loop_var: arr
+    label: "{{ arr.key }}"

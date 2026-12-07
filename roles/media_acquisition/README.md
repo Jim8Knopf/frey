@@ -956,6 +956,66 @@ cooldown: it is a test not attempted rather than a failed one, so the next gate
 run retries the moment DNS returns instead of waiting out
 `INDEXER_RETRY_SECONDS`.
 
+### The codec policy, and why it is not in Recyclarr
+
+**The Pi 5 has no video encoder**, so every Jellyfin transcode is software and
+competes with the gateway for CPU. Which codec a release carries decides
+whether a play is free or expensive, and the two problem codecs are *not*
+treated alike:
+
+| codec | Pi 5 hardware | policy | score |
+| --- | --- | --- | --- |
+| H.264 | decode | preferred | 0 (wins on the language score alone) |
+| HEVC / x265 | **decode works** | penalised, not banned | −200 |
+| AV1 | none at all | effectively rejected | −10000 |
+
+HEVC direct-plays to a TV or a Jellyfin app; only browsers cannot take it and
+force a transcode. AV1 has no hardware decode here at all. And banning both
+would have been actively harmful: measured 2026-12-07, the **only** 1080p
+releases of Merlin on the configured indexers were x265 and AV1, so a blanket
+reject would have made 65 wanted episodes permanently unobtainable.
+
+**The arithmetic matters**, because custom format scores are additive with the
+language scores and the profile minimum is 0:
+
+```
+English (+500) + x265 (-200) =  +300  -> allowed, ranked below H.264
+German  (+300) + x265 (-200) =  +100  -> allowed
+no language match + x265     =  -200  -> rejected
+anything        + AV1        < -9000  -> rejected
+```
+
+Raising the x265 penalty past the primary language score silently turns a
+preference into a ban. That is the one number to be careful with.
+`minFormatScore` is deliberately never written by this policy — it belongs to
+the language policy, and changing it here would alter that silently.
+
+**Why not Recyclarr.** Same reason as the language policy, and it is worth
+being blunt: `profiles.score_overrides` in `defaults/main.yml` has **never
+reached either application**. Recyclarr must fetch the TRaSH Guides over the
+uplink first, and until 2026-12-07 it had no resolver of its own at all — it
+used Docker's embedded DNS, which could not resolve `github.com`, so every
+nightly run died with `Could not resolve host` after deleting its own git
+cache. Measured that day: Sonarr had **2** custom formats, both from the
+language policy, and HEVC and AV1 were accepted as readily as H.264.
+
+The resolver is fixed (`stack_dns()` now covers bazarr, recyclarr and
+cleanuparr, which had been missed), and the guides clone succeeds — but
+Recyclarr's config in this repo is still written against an **old schema**: it
+names include templates like `sonarr-v4-quality-profile-web-1080p` that no
+longer exist, and modern templates are self-contained configs keyed by
+`trash_id` with `custom_format_groups`. Until that is rewritten, Recyclarr
+syncs nothing, which is why the policy lives in
+`configure/codecs.yml` and talks only to the two containers.
+
+Verify it without spending an indexer request — `parse` matches custom formats
+offline:
+
+```bash
+curl -s -G --data-urlencode 'title=Show.S01E01.1080p.AV1-GRP' \
+  -H "X-Api-Key: $KEY" http://127.0.0.1:8989/api/v3/parse | jq '.customFormats[].name'
+```
+
 ## Download Speed
 
 Diagnose in this order. Measured figures below are from 2026-11-09 on a

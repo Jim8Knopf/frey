@@ -1,0 +1,182 @@
+---
+# Codec custom formats and their scores, for one Servarr application.
+#
+# Only the SCORE on the quality profile is asserted, and only for the formats
+# named here - a format edited by hand keeps its specifications, and formats
+# this policy does not own are left untouched. minFormatScore is deliberately
+# never written: it belongs to the language policy, and changing it here would
+# silently turn a codec preference into a ban.
+
+- name: "{{ arr.key }}: read existing custom formats"
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/{{ arr.value.api_version }}/customformat"
+    method: GET
+    headers:
+      Host: "{{ arr.key }}.{{ frey.local_domain }}"
+      X-Api-Key: "{{ media_secrets[arr.key] }}"
+    return_content: true
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  register: arr_codec_cfs
+  failed_when: false
+  changed_when: false
+
+- name: "{{ arr.key }}: create the codec custom formats"
+  # ReleaseTitleSpecification matches the release name, which is the only place
+  # the codec is reliably stated: the quality field says WEBDL-1080p whether
+  # the stream is H.264, HEVC or AV1.
+  #
+  # `fields` is a LIST of {name, value}, not the mapping the TRaSH Guides use -
+  # that mapping is their schema, which Recyclarr translates before it reaches
+  # the application, and posting it raw is rejected.
+  #
+  # includeCustomFormatWhenRenaming stays false: renaming on a codec tag would
+  # rewrite every existing file the first time this lands and Jellyfin would
+  # rescan the lot.
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/{{ arr.value.api_version }}/customformat"
+    method: POST
+    headers:
+      Host: "{{ arr.key }}.{{ frey.local_domain }}"
+      X-Api-Key: "{{ media_secrets[arr.key] }}"
+    body_format: json
+    body: >-
+      {{
+        {
+          'name': fmt.name,
+          'specifications': [
+            {
+              'name': fmt.name,
+              'implementation': 'ReleaseTitleSpecification',
+              'implementationName': 'Release Title',
+              'negate': false,
+              'required': true,
+              'fields': [{'name': 'value', 'value': fmt.pattern}],
+            }
+          ],
+          'includeCustomFormatWhenRenaming': false,
+        }
+      }}
+    status_code: [200, 201]
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  loop: "{{ media_acquisition.codecs.formats }}"
+  loop_control:
+    loop_var: fmt
+    label: "{{ arr.key }}:{{ fmt.name }}"
+  when:
+    - arr_codec_cfs.json is defined
+    - fmt.name not in (arr_codec_cfs.json | map(attribute='name') | list)
+  register: arr_codec_cf_add
+  failed_when: false
+
+- name: "{{ arr.key }}: record codec custom formats that could not be created"
+  ansible.builtin.set_fact:
+    media_codec_failures: >-
+      {{
+        (media_codec_failures | default([]))
+        + (arr_codec_cf_add.results | default([])
+           | rejectattr('skipped', 'defined')
+           | selectattr('status', 'defined')
+           | rejectattr('status', 'in', [200, 201])
+           | map(attribute='fmt.name') | list)
+      }}
+
+- name: "{{ arr.key }}: re-read the custom formats"
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/{{ arr.value.api_version }}/customformat"
+    method: GET
+    headers:
+      Host: "{{ arr.key }}.{{ frey.local_domain }}"
+      X-Api-Key: "{{ media_secrets[arr.key] }}"
+    return_content: true
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  register: arr_codec_cfs_now
+  failed_when: false
+  changed_when: false
+
+- name: "{{ arr.key }}: pair each codec custom format id with its score"
+  ansible.builtin.set_fact:
+    arr_codec_targets: >-
+      {%- set by_name = dict(
+            (arr_codec_cfs_now.json | map(attribute='name'))
+            | zip(arr_codec_cfs_now.json | map(attribute='id'))) -%}
+      {%- set out = [] -%}
+      {%- for fmt in media_acquisition.codecs.formats -%}
+        {%- if fmt.name in by_name -%}
+          {%- set _ = out.append({
+                'format': by_name[fmt.name] | int,
+                'name': fmt.name,
+                'score': fmt.score | int,
+              }) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+  when: arr_codec_cfs_now.json is defined
+
+- name: "{{ arr.key }}: read the quality profiles"
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/{{ arr.value.api_version }}/qualityprofile"
+    method: GET
+    headers:
+      Host: "{{ arr.key }}.{{ frey.local_domain }}"
+      X-Api-Key: "{{ media_secrets[arr.key] }}"
+    return_content: true
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  register: arr_codec_profiles
+  failed_when: false
+  changed_when: false
+
+- name: "{{ arr.key }}: score the codecs on the quality profiles"
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/{{ arr.value.api_version }}/qualityprofile/{{ p.id }}"
+    method: PUT
+    headers:
+      Host: "{{ arr.key }}.{{ frey.local_domain }}"
+      X-Api-Key: "{{ media_secrets[arr.key] }}"
+    body_format: json
+    body: "{{ arr_codec_profile_body }}"
+    status_code: [200, 202]
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  vars:
+    arr_codec_ids: "{{ arr_codec_targets | default([]) | map(attribute='format') | list }}"
+    # Replace only our own formatItems and leave every other score alone,
+    # including the language policy's.
+    arr_codec_profile_body: >-
+      {{
+        p
+        | combine({
+            'formatItems': (p.formatItems | default([])
+                            | rejectattr('format', 'in', arr_codec_ids)
+                            | list) + arr_codec_targets,
+          })
+      }}
+    # Sorted so the comparison does not depend on the order the API returns
+    # formatItems in.
+    arr_codec_current_pairs: >-
+      {{
+        (p.formatItems | default([]) | selectattr('format', 'in', arr_codec_ids)
+         | map(attribute='format') | map('int') | list)
+        | zip(p.formatItems | default([]) | selectattr('format', 'in', arr_codec_ids)
+              | map(attribute='score') | map('int') | list)
+        | map('list') | list | sort
+      }}
+    arr_codec_wanted_pairs: >-
+      {{
+        (arr_codec_targets | default([]) | map(attribute='format') | map('int') | list)
+        | zip(arr_codec_targets | default([]) | map(attribute='score') | map('int') | list)
+        | map('list') | list | sort
+      }}
+  loop: "{{ arr_codec_profiles.json | default([]) }}"
+  loop_control:
+    loop_var: p
+    label: "{{ arr.key }}:{{ p.name }}"
+  when:
+    - media_acquisition.codecs.enabled | bool
+    - arr_codec_profiles.json is defined
+    - arr_codec_targets | default([]) | length > 0
+    - >-
+      media_acquisition.codecs.all_profiles | bool
+      or p.name == (media_acquisition.profiles[arr.key].quality_profile | default(''))
+    # Idempotency: the PUT only happens when the scores actually differ.
+    - arr_codec_current_pairs != arr_codec_wanted_pairs
+  register: arr_codec_scored
+  failed_when: false

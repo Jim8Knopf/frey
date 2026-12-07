@@ -333,6 +333,7 @@ services:
     networks:
       - {{ frey.proxy_network }}
       - {{ media.network.name }}
+{{ stack_dns() }}
 {{ proxy_labels('bazarr', svc.bazarr.port) }}
     mem_limit: {{ svc.bazarr.mem_limit }}
     pids_limit: 512
@@ -544,6 +545,10 @@ services:
       - "{{ media.data_dir }}/slskd/complete:/downloads"
     networks:
       - {{ media.network.name }}
+    # No stack_dns(): soularr only ever talks to slskd and Lidarr by
+    # container name, which Docker's embedded resolver answers on its own.
+    # It also already has its own depends_on, and the macro emits a second
+    # one - a duplicate mapping key that fails compose validation.
       - {{ frey.proxy_network }}
     depends_on:
       slskd:
@@ -727,6 +732,7 @@ services:
       - "{{ appdata }}/recyclarr:/config"
     networks:
       - {{ media.network.name }}
+{{ stack_dns() }}
     labels:
       - "traefik.enable=false"
       - "frey.module=media_acquisition"
@@ -772,6 +778,7 @@ services:
     networks:
       - {{ frey.proxy_network }}
       - {{ media.network.name }}
+{{ stack_dns() }}
 {{ proxy_labels('cleanuparr', svc.cleanuparr.port) }}
     mem_limit: {{ svc.cleanuparr.mem_limit }}
     pids_limit: 256
@@ -811,6 +818,8 @@ services:
       - "{{ media.data_dir }}:/data"
     networks:
       - {{ media.network.name }}
+    # No stack_dns(): unpackerr extracts archives on local disk and
+    # resolves no external name.
     labels:
       - "traefik.enable=false"
       - "frey.module=media_acquisition"

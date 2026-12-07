@@ -1128,11 +1128,63 @@ media_acquisition:
     sonarr:
       template: web-1080p-v4
       quality_profile: WEB-1080p
-    # Scores applied on top of the TRaSH templates.
+    # Scores applied on top of the TRaSH templates. NOTE: these only take
+    # effect if Recyclarr ever syncs, which on this Pi it has not - see
+    # configure/codecs.yml, which applies the codec policy through the
+    # application APIs instead, the same way the language policy is applied.
     score_overrides:
       x265_hd: -10000      # browsers transcode HEVC
       av1: -10000
       hdr_without_sdr: -10000
+
+  # ---------------------------------------------------------------------------
+  # CODEC POLICY -> custom format scores
+  #
+  # The Pi 5 has no video ENCODER, so every Jellyfin transcode is software and
+  # competes with the gateway for CPU. Which codec a release carries therefore
+  # decides whether a play is free or expensive.
+  #
+  # The two are deliberately NOT treated alike:
+  #
+  #   AV1  has no hardware decode on a Pi 5 at all, so it is expensive even
+  #        to direct-play. -10000 against a profile minimum of 0 means no
+  #        realistic score can rescue it: it is effectively a hard reject,
+  #        which is what CLAUDE.md asks for.
+  #
+  #   HEVC/x265 DOES decode in hardware here. It direct-plays fine to a TV or
+  #        a Jellyfin app; only browsers cannot take it and force a transcode.
+  #        So it is penalised, not banned - and that distinction matters,
+  #        because measured 2026-12-07 the ONLY 1080p releases of Merlin on
+  #        the configured indexers were x265 and AV1. Rejecting both would
+  #        have made 65 wanted episodes permanently unobtainable.
+  #
+  # THE ARITHMETIC MATTERS, because scores are additive with the language
+  # scores and the profile minimum is 0 (see languages.require_one):
+  #
+  #   English (+500) + x265 (-200) = +300  -> allowed, ranked below H.264
+  #   German  (+300) + x265 (-200) = +100  -> allowed
+  #   no language match + x265     = -200  -> rejected, which is correct for
+  #                                           a release we cannot identify
+  #   anything + AV1               < -9000 -> rejected
+  #
+  # Raising the x265 penalty past the primary language score turns it from a
+  # preference into a ban. That is the one number to be careful with.
+  # ---------------------------------------------------------------------------
+  codecs:
+    enabled: true
+    # Applied to every quality profile, so it follows the series wherever they
+    # are assigned. minFormatScore is deliberately NOT touched: it belongs to
+    # the language policy and changing it here would silently alter that.
+    all_profiles: true
+    formats:
+      - name: Frey AV1
+        # Word-boundary anchored so "AV1" inside a hash or a group name does
+        # not match.
+        pattern: "\\bAV1\\b"
+        score: -10000
+      - name: Frey HEVC
+        pattern: "\\b([xh][. ]?265|HEVC)\\b"
+        score: -200
 
   # ---------------------------------------------------------------------------
   # SPOKEN LANGUAGE POLICY -> custom format scores
