@@ -227,7 +227,20 @@ try:
         raise ValueError('no enabled indexers')
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(test, enabled))
-    sys.exit(0 if all(results) else 1)
+    # ANY, not ALL, and this is load-bearing. The job here is to clear the
+    # backoff an OUTAGE left behind, and one indexer answering proves the
+    # outage is over. Requiring all of them makes a single permanently dead
+    # tracker - a public site whose domain has gone, which this setup always
+    # has one of - mean revalidation can never succeed. The -validated marker
+    # is then never written, so the gate re-tests EVERY indexer every
+    # INDEXER_RETRY_SECONDS forever, and each of those tests can fail in a bad
+    # window and earn a fresh escalating ban on a HEALTHY indexer.
+    #
+    # Measured 2026-12-07: yts.mx was dead (it failed from the host too, so
+    # not a tunnel fault), revalidation had therefore been failing for every
+    # service on a 43ms/0%-loss link, and all seven indexers sat banned while
+    # the backlog could not be searched. `all()` was the engine of that.
+    sys.exit(0 if any(results) else 1)
 except (OSError, subprocess.SubprocessError, ValueError):
     sys.exit(1)
 PY
@@ -301,10 +314,17 @@ refresh_indexer_health() {
     }
     status=$(printf '%s' "${health}" | python3 -c '
 import json, sys
+# Only the two checks that mean NOTHING can search count as failure.
+# IndexerStatusCheck and IndexerLongTermStatusCheck mean SOME indexer is
+# down, which is the standing condition of any public-tracker setup - this
+# system has a permanently dead one. Treating those as failure kept status at
+# "failed" forever, which defeated the -validated marker and kept the gate
+# re-testing every indexer on a loop, banning the healthy ones.
+FATAL = ("IndexerSearchCheck", "IndexerRssCheck")
 try:
     data = json.load(sys.stdin)
     if not isinstance(data, list): raise ValueError()
-    print("failed" if any(str(x.get("source", "")).startswith("Indexer") for x in data) else "healthy")
+    print("failed" if any(str(x.get("source", "")) in FATAL for x in data) else "healthy")
 except (ValueError, TypeError, AttributeError):
     sys.exit(1)
 ') || { log "${service} health response invalid; will retry"; continue; }

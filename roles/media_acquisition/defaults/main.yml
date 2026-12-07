@@ -191,11 +191,22 @@ media_acquisition:
     # get another chance. They were stall victims, not bad releases.
     max_blocklist_releases_per_run: 2
     blocklist_min_age_hours: 24
-    # The gate that the 2026-12-04 ban needed and did not have: the link
-    # measured `full` and answered generate_204 while sitting at 33% loss and
-    # 690ms. A reachable link is not a usable one.
+    # LOSS is the gate that matters, and the one the 2026-12-04 ban needed and
+    # did not have: the link measured `full` and answered generate_204 while
+    # sitting at 33% packet loss. A reachable link is not a usable one.
     max_packet_loss_pct: 10
-    max_rtt_ms: 400
+    # Latency is only a backstop against a pathological link, which is why
+    # this is generous. 400ms was measured blocking 33 of 82 runs over 48
+    # hours while loss was 0% -- it was the single biggest reason the backlog
+    # did not drain.
+    #
+    # The reason is that average RTT is the wrong statistic for this uplink.
+    # Measured 2026-12-07 over 30 pings: a floor of 55-114ms with mdev of
+    # 80-268ms, giving averages of 167/237/336/358/422/515ms. The path is
+    # short; the average is dragged up by bufferbloat spikes. An indexer
+    # request has a 15-100s timeout and does not care. Nothing in the 2026
+    # ban events was caused by latency -- they were loss and DNS.
+    max_rtt_ms: 1500
     probe_target: 1.1.1.1
     # Doubling backoff, capped at 4x, if indexers go down right after our own
     # searches -- that means the gate judged the link wrong.

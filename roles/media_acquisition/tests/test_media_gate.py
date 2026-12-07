@@ -25,6 +25,12 @@ class MediaGateRecoveryTest(unittest.TestCase):
         self.tunnel_dns = root / "tunnel_dns"
         self.tunnel_dns.write_text("ok")
         self.dns_probes = root / "dns_probes"
+        # "no": only the "slow" indexer fails. "yes": every indexer fails.
+        self.allfail = root / "allfail"
+        self.allfail.write_text("no")
+        # What each *arr reports on /health.
+        self.health = root / "health"
+        self.health.write_text('[{"source":"IndexerSearchCheck"}]')
         self.docker_calls = root / "docker_calls"
         self.connectivity.write_text("full")
         self.valid.write_text("false")
@@ -47,11 +53,13 @@ case "$*" in
     exit 1 ;;
   inspect*) printf true ;;
   stop*|start*) echo "$*" >> "{self.docker_calls}" ;;
-  *API_ENDPOINT=health*) printf '%s' '[{{"source":"IndexerSearchCheck"}}]' ;;
+  *API_ENDPOINT=health*) cat "{self.health}" ;;
   *API_ENDPOINT=indexer/test*)
     body=$(cat)
     echo "$body" >> "{self.calls}"
-    case "$body" in *slow*) printf '{{"isValid":%s}}' "$(cat "{self.valid}")" ;; *) printf '{{}}' ;; esac ;;
+    if [ "$(cat "{self.allfail}")" = yes ]; then printf '{{"isValid":false}}'
+    else case "$body" in *slow*) printf '{{"isValid":%s}}' "$(cat "{self.valid}")" ;; *) printf '{{}}' ;; esac
+    fi ;;
   *API_ENDPOINT=indexer*) printf '%s' '[{{"name":"slow","enable":true}},{{"name":"working","enable":true}},{{"name":"interactive","enableAutomaticSearch":false,"enableInteractiveSearch":true}},{{"name":"disabled","enable":false}}]' ;;
 esac
 ''',
@@ -89,24 +97,60 @@ esac
     def apply(self):
         subprocess.run(["bash", str(self.script), "apply"], env=self.env, check=True)
 
-    def test_failed_result_is_retried_and_outage_resets_cooldown(self):
+    def test_one_dead_indexer_does_not_prevent_validation(self):
+        """ANY indexer answering means the outage is over.
+
+        Requiring ALL of them was the engine of a ban storm. This setup always
+        has a permanently dead public tracker - measured 2026-12-07, yts.mx
+        failed from the host too - so revalidation could never succeed, the
+        -validated marker was never written, and the gate re-tested every
+        indexer every INDEXER_RETRY_SECONDS forever. Each of those tests can
+        fail in a bad window and earn a fresh escalating ban on a HEALTHY
+        indexer, which is how all seven ended up banned on a 43ms link.
+        """
+        self.apply()
+        # "slow" fails; "working" and "interactive" answer, so the outage is over.
+        self.assertTrue((self.state / "prowlarr-validated").exists())
+        self.assertTrue((self.state / "lidarr-validated").exists())
+        tested = len(self.calls.read_text().splitlines())
+        # And the marker stops the retest loop: a second run tests nothing.
+        self.apply()
+        self.assertEqual(len(self.calls.read_text().splitlines()), tested)
+
+    def test_every_indexer_failing_is_not_validated_and_is_retried(self):
+        """A real outage must still be retried rather than declared fine."""
+        self.allfail.write_text("yes")
         self.apply()
         self.assertFalse((self.state / "prowlarr-validated").exists())
-        self.assertEqual(len(self.calls.read_text().splitlines()), 6)
-        self.assertEqual(sum('working' in line for line in self.calls.read_text().splitlines()), 2)
-        self.assertEqual(sum('interactive' in line for line in self.calls.read_text().splitlines()), 2)
-        self.assertNotIn('disabled', self.calls.read_text())
-        self.assertFalse((self.state / "lidarr-validated").exists())
-        self.apply()
-        self.assertEqual(len(self.calls.read_text().splitlines()), 6)
+        first = len(self.calls.read_text().splitlines())
+        self.assertGreater(first, 0)
+        # Losing the uplink clears the cooldown, so recovery retests at once.
         self.connectivity.write_text("none")
         self.apply()
-        self.valid.write_text("true")
+        self.allfail.write_text("no")
         self.connectivity.write_text("full")
         self.apply()
         self.assertTrue((self.state / "prowlarr-validated").exists())
-        self.assertTrue((self.state / "lidarr-validated").exists())
-        self.assertEqual(len(self.calls.read_text().splitlines()), 12)
+        self.assertGreater(len(self.calls.read_text().splitlines()), first)
+
+    def test_some_indexers_down_is_not_a_reason_to_keep_retesting(self):
+        """IndexerStatusCheck and IndexerLongTermStatusCheck mean SOME indexer
+        is down - the standing condition of a public-tracker setup. Treating
+        them as failure held status at "failed" forever, which defeated the
+        -validated marker and kept the retest loop running."""
+        self.health.write_text(
+            '[{"source":"IndexerLongTermStatusCheck"},{"source":"IndexerStatusCheck"}]')
+        self.apply()
+        self.assertTrue((self.state / "prowlarr-validated").exists())
+        tested = len(self.calls.read_text().splitlines())
+        # Age the per-service cooldown out, so the ONLY thing that can stop
+        # another sweep is the validated marker plus a healthy verdict. Without
+        # this the 1800s cooldown masks the behaviour and the test cannot bite.
+        for stamp in self.state.glob("*-last-test"):
+            stamp.unlink()
+        self.apply()
+        self.assertEqual(len(self.calls.read_text().splitlines()), tested,
+                         "a down tracker must not trigger another sweep")
 
     def test_broken_tunnel_dns_skips_indexer_revalidation(self):
         """The 2026-12-05 ban amplifier.

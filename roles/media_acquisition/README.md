@@ -734,7 +734,7 @@ correct outcome:
 | --- | --- |
 | `uplink` | connectivity must be `full`. A captive portal answers every probe and resolves nothing useful |
 | `metered` | someone's phone hotspot. Only an explicit `yes` counts — NetworkManager guesses `yes (guessed)` for almost every public network |
-| `quality` | **the one the ban needed and did not have.** Loss and RTT measured on the uplink interface; `full` plus a 204 told us nothing while the link sat at 33% loss and 690 ms |
+| `quality` | **loss is the one the ban needed and did not have** — `full` plus a 204 told us nothing while the link sat at 33% loss. RTT is only a backstop against a pathological link, deliberately generous: see [below](#latency-is-a-backstop-not-a-gate) |
 | `tunnel` | searches leave through the VPN; no tunnel, no search |
 | `dns` | the clients resolve through Gluetun, **not** `frey-media-dns`, so the host resolving perfectly says nothing. When this breaks, .NET raises `SocketException(11)` under `ConnectToTcpHostAsync` — EAI_AGAIN — and every indexer "fails" into an escalating ban. Probed as described [below](#proving-dns-works-inside-the-tunnel) |
 | `indexer-banned` | only when **nothing** is usable. Searching with every indexer in backoff returns no results and stamps a fresh failure on each, escalating every ban. One flaky tracker does **not** block: a search skips an indexer Prowlarr has disabled, so it cannot extend that ban — and blocking on "any ban" was measured holding the backlog shut while six of seven indexers were healthy |
@@ -771,6 +771,46 @@ not the quality thresholds. If the backlog is not draining and the gate reads
 `queue-full` while the client looks idle, raise `max_active_torrents` — and
 check you are reading torrents and not episode records before believing the
 number.
+
+### Latency is a backstop, not a gate
+
+**Average RTT is the wrong statistic for this uplink, and setting it tight
+stopped the backlog draining.** Measured over the first 48 hours of
+`frey-media-backfill` running unattended — 82 runs, of which only **4**
+searched:
+
+| verdict | runs |
+| --- | --- |
+| `quality` | 33 |
+| `uplink` | 30 |
+| `dns` | 6 |
+| **searched** | **4** |
+| `queue-full` / `indexer-banned` / `tunnel` / `indexer-health` | 7 |
+
+`quality` was the biggest single blocker, and almost all of it was latency at
+**0% packet loss** — a 400 ms ceiling against a link that routinely averages
+more than that.
+
+The reason is jitter, not distance. Thirty pings on 2026-12-07 gave a floor of
+**55–114 ms** with `mdev` of **80–268 ms**, producing averages of
+167/237/336/358/422/515 ms. The path is short; the average is dragged up by
+bufferbloat spikes. An indexer request has a 15–100 s timeout and does not
+care. And nothing in the 2026 ban events was caused by latency — they were
+**loss** (33%) and **DNS** (EAI_AGAIN).
+
+So `max_packet_loss_pct` (10) is the real gate and `max_rtt_ms` is now 1500,
+catching only a link that is pathologically slow rather than merely jittery.
+If searches ever do start failing on a slow-but-lossless link, the
+post-search ban check backs off on its own — that safety net is what makes a
+generous ceiling affordable.
+
+The other 30 refusals were `uplink`, i.e. NetworkManager reporting
+connectivity as something other than `full`. That is the van genuinely having
+no usable internet for a third of the time, and is not tunable.
+
+Worth knowing: this uplink reports `GENERAL.METERED: yes (guessed)`, so
+treating a guess as fact would stop the backfill running at all. Only an
+explicit `yes` counts.
 
 ### Proving DNS works inside the tunnel
 

@@ -67,7 +67,7 @@ class BackfillTest(unittest.TestCase):
             "max_blocklist_releases_per_run": 2, "research_after_hours": 168,
             "blocklist_min_age_hours": 24, "max_active_torrents": 25,
             "max_stalled_ratio": 0.5, "max_packet_loss_pct": 10,
-            "max_rtt_ms": 400, "probe_target": "1.1.1.1", "backoff_hours": 6,
+            "max_rtt_ms": 1500, "probe_target": "1.1.1.1", "backoff_hours": 6,
             "services": SERVICES,
         }
         rendered = env.get_template("frey-media-backfill.py.j2").render(
@@ -188,8 +188,24 @@ exec python3 "{self.root / 'docker_stub.py'}" "$@"
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "quality")
 
-    def test_a_high_latency_uplink_blocks_every_search(self):
-        self.set_uplink(loss=0, rtt=900)
+    def test_a_pathologically_slow_uplink_blocks_every_search(self):
+        self.set_uplink(loss=0, rtt=4000)
+        self.run_backfill()
+        self.assertEqual(self.searches(), [])
+        self.assertEqual(self.blocked_reason(), "quality")
+
+    def test_ordinary_jitter_does_not_block(self):
+        """Measured 2026-12-07: a 55-114ms floor with 80-268ms of jitter gives
+        averages up to 515ms, and a 400ms ceiling blocked 33 of 82 runs over
+        48 hours at 0% loss -- the single biggest reason the backlog did not
+        drain. An indexer request has a 15-100s timeout and does not care."""
+        self.set_uplink(loss=0, rtt=620)
+        self.run_backfill()
+        self.assertEqual(len(self.searched_ids()), 3)
+
+    def test_loss_still_blocks_regardless_of_latency(self):
+        """Loss is the gate that actually predicted the ban."""
+        self.set_uplink(loss=33, rtt=120)
         self.run_backfill()
         self.assertEqual(self.searches(), [])
         self.assertEqual(self.blocked_reason(), "quality")
