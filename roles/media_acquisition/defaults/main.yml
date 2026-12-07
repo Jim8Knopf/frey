@@ -83,6 +83,31 @@ media_acquisition:
     # indexers earned escalating bans while the sites answered fine from the
     # host. Three independent providers mean a reset is retried elsewhere.
     dns_upstreams: cloudflare,quad9,google
+    # Healthcheck tolerance. Every tunnel rebuild flushes Gluetun's DNS cache
+    # and its upstream TLS connections, so a twitchy check is a direct cause
+    # of empty indexer searches. Measured 2026-12-07: three rebuilds in twelve
+    # minutes, all of them the healthcheck rather than an OpenVPN disconnect.
+    #
+    # Tolerance here is the secure direction: while the tunnel is down the
+    # killswitch stops traffic rather than leaking it, so patience costs idle
+    # time and nothing else.
+    # Hostnames to keep in Gluetun's DNS cache. The site hosts are discovered
+    # from Prowlarr automatically; these are the API hosts the Cardigann
+    # definitions call instead, which are NOT the configured baseUrl and were
+    # the ones actually failing (Prowlarr died on apibay.org while all seven
+    # baseUrl hosts resolved from cache). Add to this if a new indexer's logs
+    # show a hostname that is not its site.
+    dns_warm_enabled: true
+    # Shorter than the TTL these sites publish (commonly 300s).
+    dns_warm_interval: 3min
+    dns_warm_extra_hosts:
+      - apibay.org
+      - api.knaben.org
+      - movies-api.accel.li
+      - archive.org
+    health_initial_wait: 120s
+    health_wait_addition: 60s
+    health_success_interval: 20s
     hostname: gluetun
     image: "qmcgaw/gluetun:{{ media_versions.gluetun }}"
     mem_limit: 512m

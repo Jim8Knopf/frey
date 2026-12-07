@@ -436,7 +436,29 @@ services:
       # results and earns an escalating ban. That is why searches were
       # finding nothing while every indexer site answered fine from the host.
       - DNS_UPSTREAM_RESOLVERS={{ media_acquisition.vpn.dns_upstreams }}
-      - HEALTH_VPN_DURATION_INITIAL=30s
+      # HOW LONG A FAILING CHECK IS TOLERATED BEFORE THE TUNNEL IS REBUILT,
+      # and it is deliberately generous. Every rebuild flushes Gluetun's DNS
+      # cache and drops its upstream TLS connections, so the next lookups fail
+      # -- which is how a transient uplink blip turns into empty indexer
+      # searches and escalating bans.
+      #
+      # Measured 2026-12-07: the tunnel rebuilt three times in twelve minutes,
+      # every one of them `restarting VPN because it failed to pass the
+      # healthcheck`, not an OpenVPN disconnect. At 30s, a link that
+      # NetworkManager rated `full` for only 52 of 82 samples trips this
+      # constantly. 120s rides out a blip that the uplink recovers from on its
+      # own.
+      #
+      # Waiting longer is the SECURE direction, not a trade: while the tunnel
+      # is down the killswitch means traffic stops rather than leaks, so the
+      # only cost of tolerance is idle time. Nothing escapes the tunnel.
+      - HEALTH_VPN_DURATION_INITIAL={{ media_acquisition.vpn.health_initial_wait }}
+      # Back off further after each consecutive failure instead of hammering a
+      # rebuild every two minutes on a genuinely dead link.
+      - HEALTH_VPN_DURATION_ADDITION={{ media_acquisition.vpn.health_wait_addition }}
+      # And probe less often when healthy: at the 5s default a single dropped
+      # packet is a quarter of the evidence used to condemn the tunnel.
+      - HEALTH_SUCCESS_WAIT_DURATION={{ media_acquisition.vpn.health_success_interval }}
       # Health targets as IP literals, never hostnames. Gluetun's own
       # defaults here are cloudflare.com:443,github.com:443, which makes
       # the check that decides whether to REBUILD the tunnel depend on

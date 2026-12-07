@@ -772,6 +772,75 @@ not the quality thresholds. If the backlog is not draining and the gate reads
 check you are reading torrents and not episode records before believing the
 number.
 
+### Making indexer search reliable without weakening the tunnel
+
+Searches were coming back empty while every indexer site answered fine from
+the host. The cause was DNS inside the VPN namespace, and the fix is three
+changes that are **all strictly inside the encrypted tunnel** — nothing moved
+to plaintext, nothing bypasses the VPN, the killswitch is untouched.
+
+Measured, as uncached lookups inside the namespace:
+
+| change | failure rate |
+| --- | --- |
+| (as shipped) | **35%** (7 of 20) |
+| three DoT upstreams instead of one | 20% |
+| + tolerant healthcheck | **10%** |
+| + warmed cache | searches no longer make the uncached lookup at all |
+
+Why it mattered so much: an *arr search resolves five to seven indexer
+hostnames, and **one failed lookup reads to it as a failed indexer** — no
+results, plus an escalating 24h ban. At 35% per lookup that is ~90% certain
+per search.
+
+**1. More than one upstream resolver.** Gluetun ships with `cloudflare`
+alone, so a reset TLS handshake to `1.1.1.1:853` had nowhere to retry — and
+the journal was full of `renewing dead connection ... read: connection reset
+by peer`. `media_acquisition.vpn.dns_upstreams` is now
+`cloudflare,quad9,google`. Still DoT, still encrypted, three independent
+endpoints.
+
+**2. A healthcheck that does not rebuild the tunnel over a blip.** Every
+rebuild flushes Gluetun's DNS cache *and* drops its upstream TLS connections,
+so the next lookups fail. Measured: three rebuilds in twelve minutes, every
+one of them `restarting VPN because it failed to pass the healthcheck` — not
+an OpenVPN disconnect. At the 30s default, a link NetworkManager rated `full`
+for only 52 of 82 samples trips it constantly.
+
+`health_initial_wait` is now 120s, with a 60s addition per consecutive failure
+and a 20s probe interval. **Tolerance here is the secure direction, not a
+trade-off**: while the tunnel is down the killswitch means traffic *stops*
+rather than leaking, so patience costs idle time and nothing else. After the
+change: **zero** healthcheck rebuilds in ten minutes.
+
+**3. A warm cache, so searches never make the fragile lookup.**
+`frey-vpn-dns-warm`, every 3 minutes, resolves the indexer hostnames through
+Gluetun's own resolver while the tunnel is healthy. Cached lookups never touch
+the upstream — that was visible throughout the diagnosis, with `archive.org`
+resolving instantly from cache while every fresh name timed out.
+
+The hostnames are **discovered from Prowlarr**, unioned with
+`dns_warm_extra_hosts`, because the names an *arr actually resolves are not
+the configured `baseUrl`: the Cardigann definitions call separate API hosts,
+and Prowlarr was dying on `apibay.org` and `movies-api.accel.li` while all
+seven site hosts resolved from cache. One retry per host, because the first
+failure is usually the upstream connection being re-established.
+`frey-vpn-dns-warm status` lists what it would warm;
+`frey_vpn_dns_warm_hosts` reports how many are held.
+
+**None of this changes the security posture.** Verify it rather than trust it:
+
+```bash
+docker inspect gluetun --format '{{range .Config.Env}}{{println .}}{{end}}' \
+  | grep -E 'FIREWALL_ENABLED|DNS_UPSTREAM_RESOLVER_TYPE|DNS_KEEP'
+docker logs gluetun 2>&1 | grep -i 'firewall.*enabled successfully'
+```
+
+Expect the killswitch on, `DNS_UPSTREAM_RESOLVER_TYPE=DoT`, and
+`Keep existing nameserver(s): no` — the last one is what guarantees the stack
+never falls back to the venue's resolver. Clients resolve via `127.0.0.1`
+inside the namespace, which forwards over TLS through the tunnel.
+
 ### Latency is a backstop, not a gate
 
 **Average RTT is the wrong statistic for this uplink, and setting it tight

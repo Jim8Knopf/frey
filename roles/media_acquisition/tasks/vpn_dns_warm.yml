@@ -1,0 +1,54 @@
+---
+# Keeps the indexer hostnames in Gluetun's DNS cache so an *arr search never
+# has to make the uncached lookup that was failing 35% of the time. Purely a
+# reliability measure: every lookup still goes to Gluetun's own resolver over
+# DNS-over-TLS, inside the tunnel, with the killswitch untouched.
+- name: Install the VPN DNS cache warmer
+  ansible.builtin.template:
+    src: frey-vpn-dns-warm.sh.j2
+    dest: /usr/local/bin/frey-vpn-dns-warm
+    owner: root
+    group: root
+    mode: "0755"
+    validate: "bash -n %s"
+  when: media_vpn.enabled | bool and media_acquisition.vpn.dns_warm_enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Install the VPN DNS cache warmer units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - frey-vpn-dns-warm.service
+    - frey-vpn-dns-warm.timer
+  register: dns_warm_units
+  when: media_vpn.enabled | bool and media_acquisition.vpn.dns_warm_enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Reload systemd for the VPN DNS cache warmer
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - media_vpn.enabled | bool
+    - media_acquisition.vpn.dns_warm_enabled | bool
+    - dns_warm_units is changed
+  tags: [media, media_acquisition]
+
+- name: Enable the VPN DNS cache warmer timer
+  ansible.builtin.systemd_service:
+    name: frey-vpn-dns-warm.timer
+    enabled: true
+    state: started
+  when:
+    - media_vpn.enabled | bool
+    - media_acquisition.vpn.dns_warm_enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the VPN DNS cache warmer when it is disabled
+  ansible.builtin.include_tasks: vpn_dns_warm_absent.yml
+  when: not (media_vpn.enabled | bool and media_acquisition.vpn.dns_warm_enabled | bool)
+  tags: [media, media_acquisition]
