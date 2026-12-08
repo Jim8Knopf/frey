@@ -242,18 +242,32 @@ heading "Chaptarr"
 if ! pi 'test "$(sudo docker inspect -f "{{.State.Running}}" chaptarr 2>/dev/null)" = true' 2>/dev/null; then
     note "chaptarr is not running - skipped"
 else
+    # wget, not curl, and not for taste: Chaptarr's image ships no curl - the
+    # same fact that forces `healthcheck_enabled: false` on it - so a
+    # curl-only form exits 127 here and reads as "the API is unreachable".
+    # It has GNU wget. Chaptarr also has no python3, so the JSON is parsed on
+    # this side rather than in the container.
     chap=$(pi 'set -u
 key=$(sudo sed -n "s#.*<ApiKey>\(.*\)</ApiKey>.*#\1#p" /opt/frey/appdata/chaptarr/config.xml)
 [ -n "$key" ] || exit 1
-sudo docker exec -e K="$key" chaptarr sh -c \
-  "curl -fsS --max-time 20 -H \"X-Api-Key: \$K\" http://127.0.0.1:8789/api/v1/author -o /tmp/a.json \
-   && curl -fsS --max-time 20 -H \"X-Api-Key: \$K\" \"http://127.0.0.1:8789/api/v1/wanted/missing?pageSize=1&monitored=true\" -o /tmp/w.json \
-   && python3 - <<PY
+get() {
+  sudo docker exec -e K="$key" -e U="$1" -e O="$2" chaptarr sh -c \
+    "if command -v curl >/dev/null 2>&1; then
+       curl -fsS --max-time 20 -H \"X-Api-Key: \$K\" -o \"\$O\" \"\$U\"
+     else
+       wget -q --tries=1 --timeout=20 --header=\"X-Api-Key: \$K\" -O \"\$O\" \"\$U\"
+     fi"
+}
+get "http://127.0.0.1:8789/api/v1/author" /tmp/a.json || exit 1
+get "http://127.0.0.1:8789/api/v1/wanted/missing?pageSize=1&monitored=true" /tmp/w.json || exit 1
+sudo docker exec chaptarr sh -c "cat /tmp/a.json" > /tmp/chk-a.json
+sudo docker exec chaptarr sh -c "cat /tmp/w.json" > /tmp/chk-w.json
+python3 - <<PY
 import json
-a = json.load(open(\"/tmp/a.json\"))
-w = json.load(open(\"/tmp/w.json\"))
-print(len(a), len([x for x in a if not x.get(\"monitored\")]), w.get(\"totalRecords\"))
-PY"' 2>/dev/null)
+a = json.load(open("/tmp/chk-a.json"))
+w = json.load(open("/tmp/chk-w.json"))
+print(len(a), len([x for x in a if not x.get("monitored")]), w.get("totalRecords"))
+PY' 2>/dev/null)
     if [ -z "${chap:-}" ]; then
         note "could not read Chaptarr's API"
     else

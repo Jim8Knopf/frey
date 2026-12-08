@@ -773,6 +773,42 @@ everything that does not need the solver still revalidates and still clears
 its own backoff — and it is driven from `media_indexers`, the same list that
 attaches the tag, so the two cannot disagree.
 
+### Watching the whole request path instead of rediscovering it
+
+`frey-audiobook-pipeline` exports what a request is stuck behind, because
+every fault above had a crisp signal nobody was reading:
+
+```bash
+frey-audiobook-pipeline status     # print the readings, change nothing
+scripts/audiobook-check.sh         # the same ground with detail, from the laptop
+```
+
+| Series | Catches |
+| --- | --- |
+| `frey_media_dirs_unwritable` | the `EACCES` import failure, between deploys |
+| `frey_indexer_ban_escalations_total` | a ban deadline being pushed further out — **not** a ban merely existing |
+| `frey_audiobook_import_unit_failed` | the import helper failing for real rather than transiently |
+| `frey_readmeabook_db_connections_idle` | ReadMeABook's leaked connections filling its fixed pool of 20 |
+| `frey_readmeabook_request_errors_recent` | errors from the **last hour**, separately from the stale total |
+| `frey_chaptarr_authors_unmonitored` + `frey_chaptarr_wanted_missing` | a request pipeline that cannot search at all |
+| `frey_audiobook_collector_success` | the collector itself, since every alert above is an expression over its series |
+
+Six warning-severity alerts sit on these. None is critical: this is not the
+gateway, and none of it justifies buzzing a phone at night.
+
+Two distinctions are the whole point, and both were learned expensively. **A
+ban that exists is not a ban that is escalating** — an indexer in backoff is
+the standing condition of a public-tracker setup, while a deadline that keeps
+moving means something is retrying into a fault and buying another 24 hours
+each time. And **an error's age matters as much as its existence** — of the
+four messages on screen on 2026-12-08, two were six days old and one two days
+old, and treating them as live sent the diagnosis to the wrong service twice.
+
+It reports symptoms, not diagnoses. The three most expensive findings that day
+needed judgement no collector reproduces: that Chaptarr answers 202 and
+silently discards the field you set, that most of those errors were stale, and
+that Byparr's 500s were a resource ceiling rather than a flaky tracker.
+
 ### Making sure what was requested actually arrives
 
 **No *arr ever searches its own back catalogue.** The only recurring

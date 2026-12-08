@@ -63,6 +63,7 @@ Run from the repo root on a machine that can reach the Pi:
 scripts/monitoring-check.sh            # every target up, rules loaded, collectors fresh
 scripts/monitoring-check.sh --test     # prove a notification reaches the phone
 scripts/identity-check.sh              # assert SSO is actually enforcing
+scripts/audiobook-check.sh             # why a requested audiobook has not arrived
 scripts/media-check-updates.sh         # pinned image versions vs upstream (needs internet)
 scripts/test-portal-logic.py           # captive-portal accept logic, offline
 scripts/test-media-dns-upstream.py     # media resolver upstream selection, offline
@@ -284,6 +285,28 @@ a known hostname answers from **cache** long after the upstream died
 name), and a reserved TLD like `.invalid` is answered **locally** without ever
 consulting the upstream. Read the **output**, not the exit status — `nslookup`
 exits non-zero for NXDOMAIN as well as for a timeout.
+
+**An audiobook request crosses five services, and a fault in any of them is
+invisible.** Four sat unfulfilled from 27 October to 8 December 2026 because
+each fault looked like nothing: Byparr's pid cgroup refused forks so the only
+Cloudflare-tagged indexer failed every check; the gate's revalidation then
+re-banned it every retry, because Prowlarr resets `disabledTill` to
+failure+24h on each failure — **a ban that exists is normal here, a ban whose
+deadline keeps moving is the fault**; 130 directories in the shared media tree
+were root-owned without group write, so imports died with `EACCES`; and all
+eight Chaptarr authors were unmonitored, which makes `wanted/missing` 0 and
+means nothing is ever searched. `frey-audiobook-pipeline` now exports all of
+that (`frey-audiobook-pipeline status`), with `scripts/audiobook-check.sh` as
+the on-demand half. **Read the AGE of an error, not just its existence** — two
+of the four messages on screen that day were six days stale, and reading them
+as current sent the diagnosis to the wrong service twice.
+
+**Chaptarr's image ships no `curl`,** only GNU wget — which is why its
+healthcheck is disabled, and why anything talking to it over
+`docker exec curl` exits 127 and fails *silently*: the caller reads it as "the
+app is not answering" and skips it. That is how `chaptarr` sat in
+`backfill.services` doing nothing. Use the curl-or-wget form the backfill and
+the collector both carry.
 
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
 competes with the gateway for CPU, so quality profiles chase direct play
