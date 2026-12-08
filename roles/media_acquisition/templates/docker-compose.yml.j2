@@ -682,6 +682,7 @@ services:
     environment:
       - TZ={{ tz }}
       - LOG_LEVEL=info
+      - BLOCK_MEDIA={{ svc.byparr.block_media | default(true) | bool | lower }}
 {% if not (m.vpn.enabled | bool) %}
     networks:
       - {{ media.network.name }}
@@ -692,7 +693,12 @@ services:
       - "frey.module=media_acquisition"
     mem_limit: {{ svc.byparr.mem_limit }}
     cpus: "{{ svc.byparr.cpus }}"
-    pids_limit: 512
+{#
+  Byparr gets MORE pids than anything else here, not the stack default. A
+  browser engine is hundreds of threads and this cgroup was measured refusing
+  forks 138 times at 512; see the defaults for what that does to 1337x.
+#}
+    pids_limit: {{ svc.byparr.pids_limit | default(1024) }}
     # A browser engine needs more than the default 64MB of shared memory or
     # it crashes on heavier pages.
     shm_size: 256m

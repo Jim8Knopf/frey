@@ -58,9 +58,20 @@ case "$1" in
     if [[ "$*" == *nslookup* ]]; then
       addr="${!#}"
       echo "probe ${addr}" >> "${CALL_LOG}"
+      # Both branches exit NON-ZERO, as busybox nslookup really does: the
+      # probe asks for a random label, so a healthy upstream answers NXDOMAIN
+      # and that is an error exit too. Only the output distinguishes them, and
+      # a stub that signalled through $? instead would let a regression to
+      # exit-status checking pass unnoticed.
       for ok in ${ANSWERING}; do
-        [ "${ok}" = "${addr}" ] && exit 0
+        if [ "${ok}" = "${addr}" ]; then
+          echo "Server:  ${addr}:53"
+          echo ""
+          echo "** server can't find frey-dnsprobe-1.cloudflare.com: NXDOMAIN"
+          exit 1
+        fi
       done
+      echo ";; connection timed out; no servers could be reached"
       exit 1
     fi
     if [[ "$*" == *kill* ]]; then

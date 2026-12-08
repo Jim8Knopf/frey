@@ -36,6 +36,22 @@ class VpnNetnsGuardTest(unittest.TestCase):
         self.flock_rc = self.root / "flock_rc"
         self.flock_rc.write_text("0")
         self.ns_entries = {}
+        # A fake /proc and /sys/fs/cgroup for the solver arm, which reads
+        # pids.current and pids.max out of Byparr's cgroup. The path is
+        # derived from /proc/<pid>/cgroup exactly as on the real host, so the
+        # derivation itself is under test and not stubbed around.
+        self.sysroot = self.root / "sysroot"
+        self.cgroup = self.sysroot / "sys" / "fs" / "cgroup" / "byparr.scope"
+        self.cgroup.mkdir(parents=True)
+        proc = self.sysroot / "proc" / "900"
+        proc.mkdir(parents=True)
+        (proc / "cgroup").write_text("0::/byparr.scope\n")
+        self.set_solver_pids(5, 1024)
+        # Byparr's Docker health, and whether it is running at all.
+        self.solver_health = self.root / "solver_health"
+        self.solver_health.write_text("healthy")
+        self.solver_running = self.root / "solver_running"
+        self.solver_running.write_text("true")
 
         source = Path(__file__).parents[1] / "templates" / "frey-vpn-netns-guard.sh.j2"
         rendered = Template(source.read_text()).render(
@@ -43,7 +59,8 @@ class VpnNetnsGuardTest(unittest.TestCase):
             media_acquisition={
                 "stack_dir": str(self.root / "stack"),
                 "vpn": {"container_name": "gluetun"},
-                "netns_guard": {"lock_file": str(self.root / "lock")},
+                "netns_guard": {"lock_file": str(self.root / "lock"),
+                                "solver_pids_pct": 80},
                 "services": {n: {"enabled": True, "container_name": n} for n in CLIENTS},
             },
         )
@@ -67,7 +84,17 @@ printf '%s\\n' "$ns"
             "flock": f'#!/bin/sh\nexit "$(cat "{self.flock_rc}")"\n',
             "docker": f'''#!/bin/sh
 case "$1" in
-  inspect) cat "{self.inspect_out}" ;;
+  inspect)
+    case "$*" in
+      # The namespace arm inspects every container at once, and that call
+      # mentions byparr too - so it has to win before the single-container
+      # solver shapes below. Gluetun is only ever in the multi-container one.
+      *gluetun*) cat "{self.inspect_out}" ;;
+      *Health*byparr*) cat "{self.solver_health}" ;;
+      *Running*byparr*) cat "{self.solver_running}" ;;
+      *.State.Pid*byparr*) printf 900 ;;
+      *) cat "{self.inspect_out}" ;;
+    esac ;;
   compose)
     echo "$*" >> "{self.compose_calls}"
     rc=$(cat "{self.compose_rc}")
@@ -85,6 +112,11 @@ esac
         self.env = dict(os.environ)
         self.env["PATH"] = f"{bin_dir}:{self.env['PATH']}"
         self.env["FREY_NETNS_GUARD_STATE_DIR"] = str(self.state)
+        self.env["FREY_NETNS_GUARD_SYSROOT"] = str(self.sysroot)
+
+    def set_solver_pids(self, current, maximum):
+        (self.cgroup / "pids.current").write_text("%s\n" % current)
+        (self.cgroup / "pids.max").write_text("%s\n" % maximum)
 
     # -- helpers ----------------------------------------------------------
 
@@ -272,6 +304,130 @@ esac
         # Work that happens after the lock is taken must still be traceable.
         self.assertIn("emit_metrics", result.stderr)
         self.assertIn("rejoined the tunnel namespace", result.stderr)
+
+    # -- the solver arm ---------------------------------------------------
+
+    def test_a_solver_at_its_pid_ceiling_is_recreated(self):
+        """The 2026-12-08 fault: Byparr leaked browsers until Firefox could
+        not fork.
+
+        Measured after sixteen hours up: pids.current 462 of 512, and
+        `pids.events` reporting `max 138` - a hundred and thirty-eight refused
+        forks. Firefox logs `thread creation failed ... EAGAIN`, then
+        `Compositor thread not started`, then dies with SIGSEGV. Nothing
+        reports it: the container stays `Up`, Traefik never sees it
+        (traefik.enable=false), and the only symptom is 1337x failing every
+        check and being re-banned for 24 hours on each retry.
+        """
+        self.place(self.all_together())
+        self.set_solver_pids(900, 1024)
+        result = self.run_guard()
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.recreated(), ["byparr"])
+        self.assertEqual(self.metric("frey_solver_wedged"),
+                         "frey_solver_wedged 1")
+        self.assertEqual(self.metric("frey_solver_repairs_total"),
+                         "frey_solver_repairs_total 1")
+
+    def test_an_unhealthy_solver_is_recreated(self):
+        """The second detector, for a wedge that is not about pids: /docs
+        answers in milliseconds, so it only times out when the container is
+        genuinely thrashing."""
+        self.place(self.all_together())
+        self.solver_health.write_text("unhealthy")
+        result = self.run_guard()
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.recreated(), ["byparr"])
+
+    def test_a_healthy_solver_is_left_alone(self):
+        """The timer runs every minute, and recreating the solver mid-solve
+        throws away a browser challenge that takes 52-66s to win."""
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.run_guard()
+        self.assertEqual(self.recreated(), [])
+        self.assertEqual(self.metric("frey_solver_wedged"),
+                         "frey_solver_wedged 0")
+
+    def test_a_solver_just_below_the_threshold_is_left_alone(self):
+        """80% of the limit, not "a lot": a busy solver running several
+        browsers must not be mistaken for a leaking one."""
+        self.place(self.all_together())
+        self.set_solver_pids(818, 1024)   # 79%
+        self.run_guard()
+        self.assertEqual(self.recreated(), [])
+        self.set_solver_pids(820, 1024)   # 80%
+        self.run_guard()
+        self.assertEqual(self.recreated(), ["byparr"])
+
+    def test_an_unlimited_pid_cgroup_is_not_read_as_wedged(self):
+        """`pids.max` reads the literal string `max` when uncapped, and no
+        percentage applies to that."""
+        self.place(self.all_together())
+        self.set_solver_pids(9000, "max")
+        self.run_guard()
+        self.assertEqual(self.recreated(), [])
+
+    def test_a_stopped_solver_is_never_started(self):
+        """frey-media-gate stops parts of this stack on purpose when the van
+        is off-grid. Starting one behind the gate's back is the one harm this
+        script must not do."""
+        self.place(self.all_together())
+        self.solver_running.write_text("false")
+        self.solver_health.write_text("unhealthy")
+        self.run_guard()
+        self.assertEqual(self.recreated(), [])
+
+    def test_a_wedged_solver_defers_to_the_riseup_helper(self):
+        """Two concurrent `compose up --force-recreate` runs against one
+        service is the only way this guard could do harm, which is why it
+        shares the helper's lock."""
+        self.place(self.all_together())
+        self.set_solver_pids(900, 1024)
+        self.flock_rc.write_text("1")
+        result = self.run_guard()
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.recreated(), [])
+        # Still reported wedged: deferred is not repaired, and the metric is
+        # what the alert reads.
+        self.assertEqual(self.metric("frey_solver_wedged"),
+                         "frey_solver_wedged 1")
+        self.assertEqual(self.metric("frey_solver_repairs_total"),
+                         "frey_solver_repairs_total 0")
+
+    def test_one_lock_covers_both_arms_of_a_single_run(self):
+        """`exec 9>` applies to THIS shell, so opening it a second time would
+        replace the descriptor and drop the flock already held - leaving the
+        namespace repair running unlocked while the solver arm believed it was
+        protected. Asserted on the trace, because the lock being taken once is
+        the property, and nothing it produces is otherwise observable.
+        """
+        state = self.all_together()
+        state["qbittorrent"] = (200, "net:[2]")
+        self.place(state)
+        # Deliberately no `after` state: the namespace arm must still see
+        # qbittorrent adrift once the solver arm has run, so that both arms
+        # reach take_lock in the same run. (It therefore reports failure at
+        # the end, which is honest - the stub never moves qbittorrent.)
+        self.set_solver_pids(900, 1024)
+        result = subprocess.run(["bash", "-x", str(self.script), "heal"],
+                                env=self.env, capture_output=True, text=True)
+        # Both arms ran and both recreated.
+        self.assertEqual(sorted(self.recreated()), ["byparr", "qbittorrent"])
+        # Both asked for the lock...
+        self.assertEqual(result.stderr.count("+ take_lock"), 2)
+        # ...and it was opened, and flocked, exactly once between them.
+        # xtrace prints `exec` without its redirection, hence the bare form.
+        self.assertEqual(result.stderr.count("+ exec\n"), 1)
+        self.assertEqual(result.stderr.count("+ flock -n 9"), 1)
+
+    def test_status_reports_the_solver(self):
+        self.place(self.all_together())
+        self.set_solver_pids(900, 1024)
+        result = self.run_guard("status")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("WEDGED", result.stdout)
+        self.assertEqual(self.recreated(), [])
 
     def test_status_reports_the_drift_without_changing_anything(self):
         state = self.all_together()

@@ -32,6 +32,10 @@ class MediaGateRecoveryTest(unittest.TestCase):
         self.health = root / "health"
         self.health.write_text('[{"source":"IndexerSearchCheck"}]')
         self.docker_calls = root / "docker_calls"
+        # Byparr's Docker health, as solver_is_available() sees it. Healthy by
+        # default, so every pre-existing test keeps its original behaviour.
+        self.solver_health = root / "solver_health"
+        self.solver_health.write_text("healthy")
         self.connectivity.write_text("full")
         self.valid.write_text("false")
         bin_dir = root / "bin"
@@ -51,6 +55,7 @@ case "$*" in
       echo ";; connection timed out; no servers could be reached"
     fi
     exit 1 ;;
+  inspect*Health*byparr*) cat "{self.solver_health}" ;;
   inspect*) printf true ;;
   stop*|start*) echo "$*" >> "{self.docker_calls}" ;;
   *API_ENDPOINT=health*) cat "{self.health}" ;;
@@ -75,6 +80,7 @@ esac
             "radarr": {"enabled": False},
             "lidarr": {"enabled": True, "port": 8686, "api_version": "v1"},
             "slskd": {"enabled": True},
+            "byparr": {"enabled": True, "container_name": "byparr"},
         }
         environment = Environment(loader=FileSystemLoader(template_dir))
         environment.filters["bool"] = bool
@@ -86,6 +92,12 @@ esac
                                "dns_probe_domain": "cloudflare.com"},
                                "vpn": {"container_name": "gluetun"},
                                "services": services},
+            # "slow" is the indexer behind the solver, which makes it the one
+            # that must not be tested while the solver is down - and it is
+            # also the one the stub fails, so a regression shows up as a
+            # ban-earning test appearing in self.calls.
+            media_indexers=[{"name": "slow", "cloudflare": True},
+                            {"name": "working"}],
             media_vpn={"enabled": True},
             network_gateway={"upstream": {"interface": "wlan1"}},
             frey={"service_address": "127.0.0.1", "local_domain": "frey"},
@@ -116,6 +128,38 @@ esac
         # And the marker stops the retest loop: a second run tests nothing.
         self.apply()
         self.assertEqual(len(self.calls.read_text().splitlines()), tested)
+
+    def test_solver_backed_indexer_is_not_tested_while_the_solver_is_down(self):
+        """A test the solver cannot pass is not a test, it is a 24-hour ban.
+
+        Measured 2026-12-08: Byparr had leaked Firefox processes until its pid
+        cgroup refused forks (462 of 512, `pids.events: max 138`), so every
+        1337x check returned `Page.goto: Target page, context or browser has
+        been closed`. Docker had Byparr marked unhealthy throughout, and this
+        function revalidated anyway - from Prowlarr at 14:39, Sonarr at 14:40
+        and Lidarr at 14:41 - moving 1337x's disabledTill to failure+24h each
+        time. Prowlarr's backoff is reset in full by every failed retry, so
+        the retrying is what kept the ban alive, not the original outage.
+        """
+        self.solver_health.write_text("unhealthy")
+        self.apply()
+        tested = self.calls.read_text()
+        # "slow" wears cloudflare: true, so it must not have been touched.
+        self.assertNotIn("slow", tested)
+        # ...while everything that does not need the solver still revalidates,
+        # which is the whole point of skipping narrowly rather than bailing out.
+        self.assertIn("working", tested)
+        self.assertTrue((self.state / "prowlarr-validated").exists())
+
+    def test_solver_backed_indexer_is_tested_once_the_solver_is_healthy(self):
+        """The converse, so the skip cannot quietly become permanent.
+
+        Without this, a guard that always skipped would pass the test above
+        and silently stop the solver-backed indexer from ever recovering.
+        """
+        self.solver_health.write_text("healthy")
+        self.apply()
+        self.assertIn("slow", self.calls.read_text())
 
     def test_every_indexer_failing_is_not_validated_and_is_retried(self):
         """A real outage must still be retried rather than declared fine."""

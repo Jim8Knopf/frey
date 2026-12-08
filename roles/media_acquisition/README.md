@@ -705,6 +705,74 @@ The same shape as the rest of this file: **a setting correct on disk is not
 the setting the kernel is running**, and here, a container correct in
 `docker inspect` is not a container on the network you think it is.
 
+### The solver leaks browsers until it cannot start one, and nothing reports it
+
+**Byparr leaks a Firefox process every time a page crashes mid-solve.** Its
+pid cgroup fills over hours until the kernel refuses the next fork, and from
+that moment it can never solve anything again until it is recreated.
+
+Measured 2026-12-08 after sixteen hours up:
+
+| Signal | Reading |
+| --- | --- |
+| `pids.current` / `pids.max` | **462 of 512** |
+| `pids.events` | **`max 138`** — 138 refused forks |
+| `memory.peak` vs `mem_limit` | 2148040704 against 2 GiB — pinned at the ceiling |
+| `memory.events` | **214366** allocation stalls |
+| orphaned `firefox` processes | **3**, the oldest alive 3h34m |
+
+What Byparr logs is `Sandbox: SandboxBroker: thread creation failed
+(1 brokers): EAGAIN`, then `Compositor thread not started`, then
+`<process did exit: exitCode=null, signal=SIGSEGV>`. What Prowlarr logs is
+`500`/`502` from `http://byparr:8191/v1` and
+`Page.goto: Target page, context or browser has been closed`.
+
+**None of that names the cause, and the shape of the failure points away from
+it.** Only 1337x wears the Cloudflare tag, so only 1337x breaks — which reads
+as one flaky public tracker, not as a container at its limits. Byparr has
+`traefik.enable=false`, so the proxy never shows it. The healthcheck does go
+red eventually, but nothing acted on that.
+
+The cost is not the dead solver. **Prowlarr stamps `disabledTill` at
+failure+24h and every failed retry resets the full day**, so each thing that
+retried 1337x bought another 24 hours of ban. On the day this was measured
+`frey-media-gate`'s revalidation did exactly that three times in five minutes
+— from Prowlarr at 14:39, Sonarr at 14:40 and Lidarr at 14:41 — and 1337x,
+the biggest audiobook source in this inventory, had been unavailable for over
+six hours.
+
+Three changes, in the order they take effect:
+
+- **`pids_limit: 1024`** for Byparr alone, where everything else here gets
+  512. Headroom is not the fix, but it buys the hours the guard needs.
+- **`BLOCK_MEDIA=true`.** A Cloudflare interstitial is a few KB of HTML and
+  JavaScript; images, fonts and video on the page behind it were being
+  fetched, decoded and held for nothing. This is the `1g -> 2g` lesson of
+  2026-11-17 one level up, and raising the cap again is what this host cannot
+  afford — host swap was 2047/2047 MiB full with 148 MiB of RAM free. So the
+  work shrinks instead.
+- **`frey-vpn-netns-guard` grew a second arm.** It already watched one
+  invariant that is cheap to check, invisible to every health signal, and
+  repaired by one `compose up --force-recreate` under one lock. This is the
+  same shape, so it lives there rather than in a unit of its own:
+
+```bash
+frey-vpn-netns-guard status     # now also reports the solver and its pid count
+```
+
+  It trips at 80% of `pids_limit` — far above a genuinely busy solver (idle
+  Byparr runs 5 threads) and below the 90% at which forks began to fail — or
+  on a failing healthcheck, which catches a wedge that is not about pids.
+  A stopped Byparr is never started: `frey-media-gate` stops parts of this
+  stack on purpose when the van is off-grid. New metrics:
+  `frey_solver_wedged` and `frey_solver_repairs_total`.
+
+And **the gate no longer tests an indexer whose solver is down.** A test that
+cannot pass is not a test, it is a 24-hour ban. The skip is narrow —
+everything that does not need the solver still revalidates and still clears
+its own backoff — and it is driven from `media_indexers`, the same list that
+attaches the tag, so the two cannot disagree.
+
 ### Making sure what was requested actually arrives
 
 **No *arr ever searches its own back catalogue.** The only recurring
@@ -717,6 +785,28 @@ shrank when somebody opened the UI and clicked.
 
 `frey-media-backfill` closes that loop, every 30 minutes, three items a run.
 `frey-media-backfill status` says what it would do and which gate is shut.
+
+**Chaptarr was missing from that list until 2026-12-08, which made "I
+requested some audiobooks and nothing happened" the expected outcome rather
+than a fault.** Books are the worst case for RSS-only acquisition, not the
+mildest: an audiobook request is nearly always for a back catalogue title, and
+a novel published in 2019 is never in today's feed. So a monitored book with
+nothing on disk was searched once when it was added, if at all, and after that
+by nothing at all — Chaptarr runs no scheduled search of its own either.
+
+Measured the same day: **four requests had been sitting in AudioBookRequest
+since 2026-10-27 and 2026-10-30**, and the same author had since been added to
+Chaptarr by hand — which is what someone does when the request front end
+quietly does nothing. Worth knowing when reading that symptom: **an author
+added through Chaptarr's UI arrives unmonitored**, so it contributes nothing
+to `wanted/missing` and the backfill will not see it either. All eight authors
+on this instance were in that state. Check it before blaming the indexers:
+
+```bash
+# Authors that will never be searched, because nothing is monitoring them
+curl -fsS -H "X-Api-Key: $KEY" http://chaptarr:8789/api/v1/author |
+  python3 -c 'import json,sys; [print(a["authorName"]) for a in json.load(sys.stdin) if not a["monitored"]]'
+```
 
 **The searching is the easy part — the refusal is the feature.** The obvious
 implementation, asking each *arr to search everything missing, is the single

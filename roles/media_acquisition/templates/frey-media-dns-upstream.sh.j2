@@ -45,7 +45,7 @@
 set -uo pipefail
 
 CONTAINER="{{ media_acquisition.services.resolver.container_name }}"
-PROBE_NAME="{{ media_acquisition.dns.probe_name | default('cloudflare.com') }}"
+PROBE_DOMAIN="{{ media_acquisition.dns.probe_name | default('cloudflare.com') }}"
 PROBE_TIMEOUT="{{ media_acquisition.dns.probe_timeout_seconds | default(3) }}"
 FALLBACK_ENABLED="{{ media_acquisition.dns.fallback_to_uplink | default(true) | bool | lower }}"
 UPLINK_IFACE="{{ network_gateway.upstream.interface }}"
@@ -83,10 +83,30 @@ resolver_running() {
 # busybox nslookup has no portable timeout flag, so it is wrapped twice: once
 # inside the container so a hung lookup cannot pin a process there, and once
 # outside so a hung `docker exec` cannot stall the whole run.
+#
+# TWO THINGS HERE ARE EASY TO GET WRONG, AND BOTH HAVE BEEN
+#
+# The name is a random label under a real domain, never the domain itself. A
+# bare known name is served from dnsmasq's cache long after the upstream
+# behind it stopped answering, so a fixed probe reports every upstream healthy
+# in the middle of a real outage.
+#
+# The verdict is read from the OUTPUT, never from the exit status. A working
+# resolver answers a random label with NXDOMAIN, and busybox nslookup exits
+# non-zero for NXDOMAIN exactly as it does for a timeout - so testing `$?`
+# would mark every healthy upstream dead. What distinguishes them is the text:
+# a reply of any kind, versus a timeout or an unreachable server.
 probe_upstream() {
-  local addr="$1"
-  timeout $((PROBE_TIMEOUT + 3)) docker exec "${CONTAINER}" \
-    timeout "${PROBE_TIMEOUT}" nslookup "${PROBE_NAME}" "${addr}" >/dev/null 2>&1
+  local addr="$1" probe output
+  probe="frey-dnsprobe-${RANDOM}${RANDOM}.${PROBE_DOMAIN}"
+  output=$(timeout $((PROBE_TIMEOUT + 3)) docker exec "${CONTAINER}" \
+    timeout "${PROBE_TIMEOUT}" nslookup "${probe}" "${addr}" 2>&1)
+  case "${output}" in
+    '') return 1 ;;
+    *'no servers could be reached'*) return 1 ;;
+    *'connection timed out'*) return 1 ;;
+  esac
+  return 0
 }
 
 any_preferred_answers() {
@@ -254,7 +274,7 @@ select_upstreams() {
 show_status() {
   local addr
   echo "resolver:       ${CONTAINER} ($(resolver_running && echo running || echo 'not running'))"
-  echo "probe name:     ${PROBE_NAME}"
+  echo "probe name:     frey-dnsprobe-<random>.${PROBE_DOMAIN}"
   echo "preferred:      ${PREFERRED[*]}"
   echo "fallback:       ${FALLBACK_ENABLED}"
   echo "uplink DNS:     $(uplink_resolvers | tr '\n' ' ')"

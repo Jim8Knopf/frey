@@ -172,6 +172,20 @@ media_acquisition:
     # `compose up --force-recreate` runs against one service is the only way
     # this guard could do harm.
     lock_file: /run/frey-riseup-renew.lock
+    # The second invariant this guard watches: the Cloudflare solver must be
+    # able to start a browser.
+    #
+    # Byparr leaks a Firefox process every time a page crashes mid-solve -
+    # three were alive on 2026-12-08, the oldest for 3h34m - so its pid cgroup
+    # fills over hours until no new browser can be forked at all. Nothing
+    # reports it: the container stays `Up`, and the only visible symptom is
+    # 1337x failing every check and being re-banned for 24 hours each time.
+    #
+    # A recreate is the whole cure, and it is the same recreate the namespace
+    # arm already performs, under the same lock. 80% of pids_limit is far
+    # above a genuinely busy solver (an idle Byparr runs 5 threads, a solve a
+    # few hundred) and far below the 90% at which the fork refusals began.
+    solver_pids_pct: 80
 
   # ---------------------------------------------------------------------------
   # BACKFILL
@@ -274,6 +288,29 @@ media_acquisition:
       - name: lidarr
         command: AlbumSearch
         payload_key: albumIds
+      # Chaptarr was missing here until 2026-12-08, and it is the omission
+      # that made "I requested some audiobooks and nothing happened" the
+      # expected outcome rather than a fault.
+      #
+      # The reasoning at the top of this section applies to books exactly as
+      # it does to episodes - RSS Sync only ever shows what an indexer
+      # publishes NOW - but books are worse, because an audiobook request is
+      # almost always for a back catalogue title. A novel published in 2019 is
+      # never in today's RSS feed. So a monitored book with nothing on disk
+      # was searched once when it was added, if at all, and then never again
+      # by anything: no scheduled task in Chaptarr, and no entry here.
+      #
+      # Measured on the same day: four requests had been sitting in
+      # AudioBookRequest since 2026-10-27 and 2026-10-30, and the user had
+      # since added the same author to Chaptarr by hand - which is what
+      # someone does when the request front end quietly does nothing.
+      #
+      # BookSearch/bookIds are Readarr's names, which Chaptarr keeps as a
+      # fork of it. No season_command: a book has nothing to group by, same
+      # as a movie or an album.
+      - name: chaptarr
+        command: BookSearch
+        payload_key: bookIds
 
   uplink_gating:
     mode: pause
@@ -721,16 +758,29 @@ media_acquisition:
     # whole stack mid-search. Nothing below needs a deploy at a new parking
     # spot. See the `media_dns` tag in tasks/main.yml.
     # -------------------------------------------------------------------------
-    # Name used to test whether an upstream really answers. Deliberately not an
-    # indexer domain: those are exactly what a filtering network blocks, so one
-    # would report a healthy resolver as dead.
+    # Domain used to test whether an upstream really answers. Deliberately not
+    # an indexer domain: those are exactly what a filtering network blocks, so
+    # one would report a healthy resolver as dead.
+    #
+    # A RANDOM LABEL is prefixed to it at probe time, and that part is not
+    # cosmetic. A bare known name is answered from the resolver's own cache
+    # long after the upstream behind it has died: `archive.org` resolved while
+    # every fresh name timed out, and `getent hosts apibay.org` succeeded
+    # minutes after Prowlarr had failed on that very name. So a fixed probe
+    # reports `answers` for all four upstreams during a real outage, which is
+    # the single most misleading thing this script can say. A reserved TLD is
+    # no better - dnsmasq answers `.invalid` itself, never consulting anyone.
+    #
+    # This is the same probe shape frey-media-gate's tunnel_dns_is_answering()
+    # and frey-media-backfill already use; it was the one place still asking a
+    # question the cache could answer.
     #
     # These two names are read by the frey-media-dns-upstream script template.
     # They were previously spelled `probe_timeout` and `fall_back_to_host_
     # resolvers` here while every consumer read `probe_timeout_seconds` and
     # `fallback_to_uplink`, so both settings were silently inert - the defaults
     # happened to match, which is why it never showed.
-    probe_name: example.com
+    probe_name: cloudflare.com
     probe_timeout_seconds: 3
     # Forward to the uplink's own DHCP resolvers while none of `upstreams`
     # answers. Turning this off removes the servers-file indirection entirely:
@@ -1080,6 +1130,39 @@ media_acquisition:
       # endpoint runs an actual browser solve and outlasts any reasonable
       # timeout, which left the container permanently marked unhealthy.
       health_path: /docs
+      # 1024, not the 512 every other container in this stack gets.
+      #
+      # Measured 2026-12-08, after sixteen hours up: pids.current was 462 of
+      # 512 and pids.events reported `max 138` - a hundred and thirty-eight
+      # times the cgroup refused a fork. Firefox does not survive that. It
+      # logs `SandboxBroker: thread creation failed (1 brokers): EAGAIN`,
+      # then `Compositor thread not started`, then dies with SIGSEGV, and
+      # Byparr answers Prowlarr `500` or `502` with
+      # `Page.goto: Target page, context or browser has been closed`.
+      #
+      # What that costs is not a dead container. It is 1337x - which this
+      # inventory calls the single biggest win for finding audiobooks, and
+      # which is the only indexer wearing the Cloudflare tag - failing every
+      # check and earning a fresh 24h ban each time anything retries it.
+      #
+      # The headroom is not the whole fix, because the leak that fills it is
+      # upstream's (see block_media below and the solver arm of
+      # frey-vpn-netns-guard). It buys the hours in which the guard notices.
+      pids_limit: 1024
+      # Solve a challenge without downloading what a challenge never reads.
+      #
+      # Byparr 3.x exposes exactly one knob that reduces work per solve, and
+      # the interstitial is a few KB of HTML and JavaScript - images, fonts,
+      # video and audio on the page behind it are fetched, decoded and held in
+      # the browser's heap for nothing. Measured on the same run as the pids
+      # figures above: memory.peak was 2148040704 bytes against a 2 GiB cap,
+      # i.e. pinned exactly at the ceiling, with 214366 allocation stalls.
+      #
+      # This is the `mem_limit: 1g -> 2g` lesson from 2026-11-17 one level up.
+      # Raising the cap again is the thing this host cannot afford - host swap
+      # was 2047/2047 MiB full with 148 MiB of RAM free when this was measured
+      # - so the work has to shrink instead.
+      block_media: true
 
     recyclarr:
       # TRaSH-guide quality profiles and custom formats as code, on a timer.

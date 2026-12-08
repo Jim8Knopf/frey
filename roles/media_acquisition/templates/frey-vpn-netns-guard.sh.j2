@@ -50,6 +50,24 @@
 #
 #   frey-vpn-netns-guard status   report, change nothing
 #   frey-vpn-netns-guard heal     repair if needed (the timer's mode)
+#
+# THE SECOND INVARIANT: THE SOLVER MUST BE ABLE TO START A BROWSER
+#
+# Byparr leaks a Firefox process whenever a page crashes mid-solve, so its pid
+# cgroup fills over hours until the kernel refuses the next fork. Measured
+# 2026-12-08 after sixteen hours up: pids.current 462 of 512, pids.events
+# `max 138`, three orphaned Firefox processes, the oldest alive 3h34m.
+#
+# This is the same shape of fault as the stale namespace, which is why it
+# lives here rather than in a unit of its own: an invariant that is cheap to
+# check, invisible to everything that reports health, and repaired by exactly
+# the one `compose up --force-recreate` this script already runs under this
+# lock. Byparr keeps answering /docs, so Docker calls it healthy for a while
+# and Traefik never sees it at all; what shows instead is 1337x - the only
+# indexer wearing the Cloudflare tag, and the biggest audiobook source in
+# this inventory - failing every check with
+# `Page.goto: Target page, context or browser has been closed`, and earning a
+# fresh 24-hour ban on each retry.
 # =============================================================================
 set -uo pipefail
 
@@ -74,6 +92,20 @@ CLIENTS=(
 {% endif %}
 {% endfor %}
 )
+
+{% if media_acquisition.services.byparr.enabled %}
+SOLVER="{{ media_acquisition.services.byparr.container_name | default('byparr') }}"
+{% else %}
+SOLVER=""
+{% endif %}
+SOLVER_PIDS_PCT="{{ media_acquisition.netns_guard.solver_pids_pct | default(80) }}"
+SOLVER_WEDGED="${STATE_DIR}/solver-wedged"
+SOLVER_REPAIRS="${STATE_DIR}/solver-repairs"
+# Prefixed to the /proc and /sys/fs/cgroup paths read below. Overridable only
+# so roles/media_acquisition/tests/test_vpn_netns_guard.py can lay out a fake
+# cgroup tree; nothing in the running system sets it. Same convention as
+# FREY_MEDIA_DNS_STATE_DIR in frey-media-dns-upstream.
+SYSROOT="${FREY_NETNS_GUARD_SYSROOT:-}"
 
 log() { logger -t frey-vpn-netns-guard -- "$*"; [ -t 1 ] && echo "$*"; }
 
@@ -155,6 +187,22 @@ emit_metrics() {
     echo "# HELP frey_vpn_netns_guard_last_run_seconds Unix time of the last guard run."
     echo "# TYPE frey_vpn_netns_guard_last_run_seconds gauge"
     echo "frey_vpn_netns_guard_last_run_seconds $(date +%s)"
+{% if media_acquisition.services.byparr.enabled %}
+    # Read from the files heal_solver wrote, which is why the dispatch runs
+    # that arm BEFORE this one: a wedged solver is reported in the same run
+    # that repaired it, not one minute later.
+    local wedged=0 solver_repairs=0
+    [ ! -r "${SOLVER_WEDGED}" ] || read -r wedged < "${SOLVER_WEDGED}" || wedged=0
+    [[ "${wedged}" =~ ^[01]$ ]] || wedged=0
+    [ ! -r "${SOLVER_REPAIRS}" ] || read -r solver_repairs < "${SOLVER_REPAIRS}" || solver_repairs=0
+    [[ "${solver_repairs}" =~ ^[0-9]+$ ]] || solver_repairs=0
+    echo "# HELP frey_solver_wedged Cloudflare solver is running but cannot start a browser."
+    echo "# TYPE frey_solver_wedged gauge"
+    echo "frey_solver_wedged ${wedged}"
+    echo "# HELP frey_solver_repairs_total Times the guard has recreated a wedged Cloudflare solver."
+    echo "# TYPE frey_solver_repairs_total counter"
+    echo "frey_solver_repairs_total ${solver_repairs}"
+{% endif %}
   } > "${METRIC_FILE}.tmp" && mv "${METRIC_FILE}.tmp" "${METRIC_FILE}"
 }
 
@@ -163,6 +211,114 @@ bump_repairs() {
   [ ! -r "${REPAIR_COUNT}" ] || read -r repairs < "${REPAIR_COUNT}" || repairs=0
   [[ "${repairs}" =~ ^[0-9]+$ ]] || repairs=0
   printf '%s\n' "$((repairs + 1))" > "${REPAIR_COUNT}" 2>/dev/null || true
+}
+
+# -----------------------------------------------------------------------------
+# The lock
+#
+# Taken at most once per run and then held for the rest of it. Both arms below
+# recreate services, and `exec 9>` applies its redirection to THIS shell, so a
+# second attempt would reopen the descriptor and drop the flock already held.
+# -----------------------------------------------------------------------------
+
+LOCK_HELD=0
+
+take_lock() {
+  [ "${LOCK_HELD}" -eq 0 ] || return 0
+  # Deliberately no `2>/dev/null` on the exec: it would apply to this shell
+  # and permanently discard every diagnostic the rest of the run produces,
+  # `bash -x` output included. That is how an earlier bug here was found -- a
+  # trace that simply stopped mid-function. The lock lives in /run and this
+  # runs as root, so failing to open it means a broken host and deserves to
+  # be loud.
+  exec 9>"${LOCK}"
+  flock -n 9 2>/dev/null || return 1
+  LOCK_HELD=1
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# The solver arm
+# -----------------------------------------------------------------------------
+
+# pids.current and pids.max for the solver's cgroup, or nothing.
+#
+# The path is derived from /proc/<pid>/cgroup rather than assembled from the
+# container id, because that spelling depends on Docker's cgroup driver
+# (`system.slice/docker-<id>.scope` under systemd, `/docker/<id>` under
+# cgroupfs) and getting it wrong fails silently as "no limit found".
+solver_pids() {
+  local pid relative base current max
+  pid="$(docker inspect -f '{% raw %}{{.State.Pid}}{% endraw %}' "${SOLVER}" 2>/dev/null)" || return 1
+  [ -n "${pid}" ] && [ "${pid}" != 0 ] || return 1
+  relative="$(sed -n 's#^0::##p' "${SYSROOT}/proc/${pid}/cgroup" 2>/dev/null)" || return 1
+  [ -n "${relative}" ] || return 1
+  base="${SYSROOT}/sys/fs/cgroup${relative}"
+  read -r current < "${base}/pids.current" 2>/dev/null || return 1
+  read -r max < "${base}/pids.max" 2>/dev/null || return 1
+  printf '%s %s\n' "${current}" "${max}"
+}
+
+# Echoes why the solver is wedged and returns 0, or returns 1 if it is fine.
+solver_wedge_reason() {
+  local running pids current max health
+  [ -n "${SOLVER}" ] || return 1
+  running="$(docker inspect -f '{% raw %}{{.State.Running}}{% endraw %}' "${SOLVER}" 2>/dev/null)"
+  # Not running is never this fault. frey-media-gate stops parts of this stack
+  # on purpose when the van is off-grid, and starting one behind the gate's
+  # back is exactly the harm this script must not do.
+  [ "${running}" = true ] || return 1
+
+  # pids first, because it is the cause and it is measurable long before
+  # anything downstream notices. `pids.max` reads the literal string `max`
+  # when the cgroup is unlimited, which no percentage applies to.
+  if pids="$(solver_pids)"; then
+    read -r current max <<< "${pids}"
+    if [[ "${current}" =~ ^[0-9]+$ ]] && [[ "${max}" =~ ^[0-9]+$ ]] && [ "${max}" -gt 0 ] &&
+       [ $(((current * 100) / max)) -ge "${SOLVER_PIDS_PCT}" ]; then
+      printf 'pids %s/%s, at or past %s%%\n' "${current}" "${max}" "${SOLVER_PIDS_PCT}"
+      return 0
+    fi
+  fi
+
+  # Then the healthcheck, which catches a wedge that is not about pids. The
+  # probe is /docs and answers in milliseconds, so it only times out when the
+  # container is genuinely thrashing, and Docker reports `starting` for the
+  # whole start period - so this cannot fire on a cold container.
+  health="$(docker inspect -f '{% raw %}{{if .State.Health}}{{.State.Health.Status}}{{end}}{% endraw %}' "${SOLVER}" 2>/dev/null)"
+  if [ "${health}" = unhealthy ]; then
+    printf 'healthcheck failing\n'
+    return 0
+  fi
+  return 1
+}
+
+bump_solver_repairs() {
+  local repairs=0
+  [ ! -r "${SOLVER_REPAIRS}" ] || read -r repairs < "${SOLVER_REPAIRS}" || repairs=0
+  [[ "${repairs}" =~ ^[0-9]+$ ]] || repairs=0
+  printf '%s\n' "$((repairs + 1))" > "${SOLVER_REPAIRS}" 2>/dev/null || true
+}
+
+heal_solver() {
+  local reason
+  if ! reason="$(solver_wedge_reason)"; then
+    printf '0\n' > "${SOLVER_WEDGED}" 2>/dev/null || true
+    return 0
+  fi
+  printf '1\n' > "${SOLVER_WEDGED}" 2>/dev/null || true
+  if ! take_lock; then
+    log "${SOLVER} is wedged (${reason}), but the Riseup helper holds the lock: it recreates it as its own last step"
+    return 0
+  fi
+  log "${SOLVER} cannot start a browser (${reason}) - recreating; every indexer behind it fails its check meanwhile, and each failure re-bans it for 24h"
+  if ! docker compose -f "${STACK}" up -d --no-deps --force-recreate "${SOLVER}" >/dev/null 2>&1; then
+    log "recreating ${SOLVER} failed; the next run retries"
+    return 1
+  fi
+  bump_solver_repairs
+  log "recreated ${SOLVER}"
+  return 0
 }
 
 # -----------------------------------------------------------------------------
@@ -181,14 +337,7 @@ heal() {
     return 0
   fi
 
-  # `exec` with no command applies its redirections to THIS shell, which is
-  # why there is no `2>/dev/null` here: it would permanently discard every
-  # diagnostic the rest of the run produces, `bash -x` output included. That
-  # is how this line was found -- a trace that simply stopped mid-function.
-  # The lock lives in /run and this runs as root, so a failure to open it
-  # means a broken host and deserves to be loud rather than swallowed.
-  exec 9>"${LOCK}"
-  if ! flock -n 9 2>/dev/null; then
+  if ! take_lock; then
     log "{% raw %}${#stranded[@]}{% endraw %} client(s) stranded, but the Riseup helper holds the lock: it recreates them as its own last step"
     emit_metrics "{% raw %}${#stranded[@]}{% endraw %}" deferred
     return 0
@@ -230,10 +379,24 @@ status() {
   else
     echo "stranded: ${stranded[*]}"
   fi
+  if [ -n "${SOLVER}" ]; then
+    local reason pids
+    pids="$(solver_pids || true)"
+    if reason="$(solver_wedge_reason)"; then
+      echo "solver ${SOLVER}: WEDGED (${reason})"
+    else
+      echo "solver ${SOLVER}: ok${pids:+ (pids ${pids% *}/${pids#* })}"
+    fi
+  fi
 }
 
 case "${1:-heal}" in
-  heal) heal ;;
+  # The solver arm first, and then heal unconditionally: heal is what writes
+  # the metrics file, and it must see this run's solver state rather than the
+  # previous run's. Its own exit status is the one that matters, because a
+  # stranded client stops every download while a wedged solver only costs the
+  # indexers behind it.
+  heal) heal_solver || true; heal ;;
   status) status ;;
   *)
     echo "usage: $(basename "$0") {heal|status}" >&2
