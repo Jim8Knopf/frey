@@ -1227,12 +1227,28 @@ media_acquisition:
   # competes with the gateway for CPU. Which codec a release carries therefore
   # decides whether a play is free or expensive.
   #
-  # The two are deliberately NOT treated alike:
+  # The three are deliberately NOT treated alike:
   #
   #   AV1  has no hardware decode on a Pi 5 at all, so it is expensive even
   #        to direct-play. -10000 against a profile minimum of 0 means no
   #        realistic score can rescue it: it is effectively a hard reject,
   #        which is what CLAUDE.md asks for.
+  #
+  #   VC-1 is the worst case on this host and is also a hard reject. It has no
+  #        hardware decode on a Pi 5, AND no browser or TV app can direct-play
+  #        it, so it is the one codec that forces BOTH a software decode and a
+  #        software encode on every client. Measured 2026-12-08 on an
+  #        otherwise idle Pi, a 1080p VC-1 BluRay REMUX transcoded at 0.86x
+  #        realtime - 21 fps against the 23.976 the stream needs. While the
+  #        host was starved of memory the same file managed 0.12-0.44x. Below
+  #        1.0x there is no buffer depth that hides it: playback stalls, the
+  #        viewer seeks, and each seek restarts the transcode from scratch.
+  #
+  #        This is not hypothetical. One VC-1 file reached the library, it was
+  #        the first one somebody tried to watch, and it produced eight
+  #        abandoned transcodes in half an hour. Of 187 files in the library
+  #        it was the only VC-1, so rejecting it costs nothing and bans no
+  #        release anyone would want.
   #
   #   HEVC/x265 DOES decode in hardware here. It direct-plays fine to a TV or
   #        a Jellyfin app; only browsers cannot take it and force a transcode.
@@ -1249,6 +1265,7 @@ media_acquisition:
   #   no language match + x265     = -200  -> rejected, which is correct for
   #                                           a release we cannot identify
   #   anything + AV1               < -9000 -> rejected
+  #   anything + VC-1              < -9000 -> rejected
   #
   # Raising the x265 penalty past the primary language score turns it from a
   # preference into a ban. That is the one number to be careful with.
@@ -1264,6 +1281,14 @@ media_acquisition:
         # Word-boundary anchored so "AV1" inside a hash or a group name does
         # not match.
         pattern: "\\bAV1\\b"
+        score: -10000
+      - name: Frey VC-1
+        # The leading \b is what keeps this off H.264: "AVC" and "AVC-1080p"
+        # both contain "VC", but the V is preceded by a word character so the
+        # boundary fails. The trailing \b likewise stops "VC-1080p" matching
+        # on its leading 1. Separator optional, because release names arrive
+        # dot-separated as often as hyphenated.
+        pattern: "\\bVC[-. ]?1\\b"
         score: -10000
       - name: Frey HEVC
         pattern: "\\b([xh][. ]?265|HEVC)\\b"
