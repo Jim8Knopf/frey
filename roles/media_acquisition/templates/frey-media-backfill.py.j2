@@ -141,13 +141,33 @@ def log(message):
 
 def app_request(service, port, api, endpoint, method='GET', payload=None):
     remote = '/tmp/frey-backfill-response.json'
+    # curl OR wget, and the fallback is not defensive padding.
+    #
+    # Chaptarr's image ships no curl - the same fact that forces
+    # `healthcheck_enabled: false` on it in defaults - so `docker exec curl`
+    # exits 127 for that one service while working for every other *arr. The
+    # cost of getting this wrong is invisible: app_request returns None,
+    # which this script already treats as "the app is not answering", so
+    # Chaptarr is silently skipped and the audiobook backlog is never
+    # searched. It was exactly that for the first hours after Chaptarr was
+    # added to backfill.services. It has GNU wget 1.21.4 instead.
+    #
+    # The request is still made from INSIDE the container either way, which
+    # is what keeps the API key off the host's command lines and out of its
+    # logs.
     script = (
         'key=$(sed -n "s#.*<ApiKey>\\(.*\\)</ApiKey>.*#\\1#p" /config/config.xml); '
         '[ -n "${key}" ] || exit 9; '
+        'url="http://127.0.0.1:${REQ_PORT}/api/${REQ_API}/${REQ_ENDPOINT}"; '
+        'if command -v curl >/dev/null 2>&1; then '
         'curl -fsS --max-time "${REQ_TIMEOUT}" -X "${REQ_METHOD}" '
         '-H "X-Api-Key: ${key}" -H "Content-Type: application/json" '
-        '${REQ_BODY:+--data "${REQ_BODY}"} '
-        '-o "${REQ_OUT}" "http://127.0.0.1:${REQ_PORT}/api/${REQ_API}/${REQ_ENDPOINT}"'
+        '${REQ_BODY:+--data "${REQ_BODY}"} -o "${REQ_OUT}" "${url}"; '
+        'else '
+        'wget -q --tries=1 --timeout="${REQ_TIMEOUT}" '
+        '--header="X-Api-Key: ${key}" --header="Content-Type: application/json" '
+        '${REQ_BODY:+--post-data="${REQ_BODY}"} -O "${REQ_OUT}" "${url}"; '
+        'fi'
     )
     env = ['-e', 'REQ_PORT=%d' % port, '-e', 'REQ_API=' + api,
            '-e', 'REQ_ENDPOINT=' + endpoint, '-e', 'REQ_METHOD=' + method,

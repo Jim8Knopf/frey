@@ -690,5 +690,41 @@ sys.exit(1)
 '''
 
 
+class BackfillTransportTest(unittest.TestCase):
+    """The request transport has to work for every service in the list.
+
+    Chaptarr's image ships no curl - the same fact that forces
+    `healthcheck_enabled: false` on it in the role's defaults - so a
+    curl-only `docker exec` form exits 127 for that one service while working
+    for every other *arr. Nothing reports it: app_request returns None, which
+    this script already treats as "the app is not answering", so Chaptarr is
+    skipped and the audiobook backlog is never searched. It was exactly that
+    for the first hours after chaptarr was added to backfill.services.
+    """
+
+    def setUp(self):
+        source = (Path(__file__).parents[1] / "templates"
+                  / "frey-media-backfill.py.j2")
+        self.source = source.read_text()
+
+    def test_the_request_falls_back_to_wget(self):
+        self.assertIn("command -v curl", self.source)
+        self.assertIn("wget -q", self.source)
+
+    def test_the_wget_branch_can_post(self):
+        """Every search this script issues is a POST of a JSON command, so a
+        GET-only fallback would skip Chaptarr just as silently."""
+        self.assertIn("--post-data", self.source)
+
+    def test_chaptarr_is_in_the_service_list(self):
+        """Books are the worst case for RSS-only acquisition, not the mildest:
+        a request is nearly always for a back catalogue title, and Chaptarr
+        schedules no search of its own."""
+        defaults = (Path(__file__).parents[1] / "defaults" / "main.yml").read_text()
+        self.assertIn("- name: chaptarr", defaults)
+        self.assertIn("command: BookSearch", defaults)
+        self.assertIn("payload_key: bookIds", defaults)
+
+
 if __name__ == "__main__":
     unittest.main()

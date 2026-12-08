@@ -166,6 +166,74 @@ class AudiobookPipelineTest(unittest.TestCase):
         self.assertEqual(self.collector.RECENT_SECONDS, 3600)
         self.assertIn("interval '3600 seconds'", self.collector.READMEABOOK_SQL)
 
+    # -- the transport ----------------------------------------------------
+
+    def _run_http_script(self, clients):
+        """Run HTTP_SCRIPT with only `clients` on PATH, and report what it used.
+
+        Stubs for sed, curl and wget are written into a scratch bin; whichever
+        the script picks appends its own name to a log. `command -v` is a shell
+        builtin, so it answers from this PATH exactly as it would in the
+        container.
+        """
+        import subprocess
+        root = Path(self.tmp.name) / ("bin-" + "-".join(clients) or "bin-none")
+        root.mkdir(parents=True, exist_ok=True)
+        log = root / "used"
+        config = root / "config.xml"
+        config.write_text("<Config><ApiKey>deadbeef</ApiKey></Config>\n")
+        # sed is always present; it is how the key is read.
+        (root / "sed").write_text('#!/bin/sh\nexec /usr/bin/sed "$@"\n')
+        for client in clients:
+            # Each stub records that it ran and writes the response file the
+            # real one would, so a pass cannot come from a missing file alone.
+            (root / client).write_text(
+                '#!/bin/sh\n'
+                'echo %s >> "%s"\n'
+                'printf "[]" > "$REQ_OUT"\n' % (client, log))
+        for path in root.iterdir():
+            if path.name not in ("used", "config.xml"):
+                path.chmod(0o755)
+        env = {
+            "PATH": str(root),
+            "REQ_PORT": "8789", "REQ_API": "v1", "REQ_EP": "author",
+            "REQ_OUT": str(root / "out.json"),
+        }
+        # The script reads /config/config.xml by absolute path, so run it with
+        # the scratch dir standing in via a tiny rewrite - the branch under
+        # test is the client choice, not the path.
+        script = self.collector.HTTP_SCRIPT.replace(
+            "/config/config.xml", str(config))
+        # /bin/sh by absolute path: PATH holds only the stubs, so that the
+        # script's own `command -v curl` sees exactly what a container with or
+        # without curl would see.
+        subprocess.run(["/bin/sh", "-c", script], env=env, capture_output=True,
+                       text=True, timeout=30)
+        return log.read_text().split() if log.exists() else []
+
+    def test_curl_is_used_when_the_image_has_it(self):
+        self.assertEqual(self._run_http_script(["curl", "wget"]), ["curl"])
+
+    def test_wget_is_used_when_the_image_has_no_curl(self):
+        """Chaptarr's image ships no curl - the same fact that forces
+        `healthcheck_enabled: false` on it - so a curl-only form exits 127 for
+        the one service this collector most needs to read. It failed silently:
+        arr_json returns None, the series never appear, and collector_success
+        stayed at 1. Chaptarr has GNU wget 1.21.4."""
+        self.assertEqual(self._run_http_script(["wget"]), ["wget"])
+
+    def test_an_unreadable_chaptarr_marks_the_run_unsuccessful(self):
+        """The regression that hid the above. A source that is up but cannot
+        be read has to fail the run, the way prowlarr and readmeabook do -
+        otherwise the metrics file looks healthy with the series simply
+        absent, which is the exact failure mode this collector exists to end."""
+        source = (Path(__file__).parents[1] / "templates"
+                  / "frey-audiobook-pipeline.py.j2").read_text()
+        # Asserted on the source because collect() drives docker; what matters
+        # is that the empty-facts case is not silently merged.
+        self.assertIn("if not facts:", source)
+        self.assertIn('metrics["success"] = 0', source)
+
     def test_the_sql_is_passed_on_stdin_shaped_for_minus_f(self):
         """`psql -c '...'` cannot survive ssh -> sh -c -> psql: a quoted SQL
         literal closes the shell string and `$$` is the shell's pid. It

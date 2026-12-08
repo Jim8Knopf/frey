@@ -103,6 +103,31 @@ def container_running(name):
     return bool(out) and out.strip() == "true"
 
 
+# curl OR wget, and the fallback is not defensive padding.
+#
+# Chaptarr's image ships no curl - the same fact that forces
+# `healthcheck_enabled: false` on it in the role's defaults - so a curl-only
+# form exits 127 for the one service this collector most needs to read, and
+# fails silently: arr_json returns None and the series simply never appear,
+# with collector_success still reading 1 unless something checks. Chaptarr
+# ships GNU wget 1.21.4 instead, and a failed wget still exits non-zero
+# (rc=6 on a rejected key), so error detection survives the swap.
+#
+# The request is made from INSIDE the container either way, which is what
+# keeps the API key off the host's command lines and out of its logs.
+HTTP_SCRIPT = (
+    'key=$(sed -n "s#.*<ApiKey>\\(.*\\)</ApiKey>.*#\\1#p" /config/config.xml); '
+    '[ -n "${key}" ] || exit 9; '
+    'url="http://127.0.0.1:${REQ_PORT}/api/${REQ_API}/${REQ_EP}"; '
+    'if command -v curl >/dev/null 2>&1; then '
+    'curl -fsS --max-time 20 -H "X-Api-Key: ${key}" -o "${REQ_OUT}" "${url}"; '
+    'else '
+    'wget -q --tries=1 --timeout=20 --header="X-Api-Key: ${key}" '
+    '-O "${REQ_OUT}" "${url}"; '
+    'fi'
+)
+
+
 def arr_json(container, port, api, endpoint):
     """GET an *arr endpoint from inside its own container.
 
@@ -113,16 +138,10 @@ def arr_json(container, port, api, endpoint):
     which looks exactly like the app returning malformed JSON.
     """
     remote = "/tmp/frey-audiobook-pipeline.json"
-    script = (
-        'key=$(sed -n "s#.*<ApiKey>\\(.*\\)</ApiKey>.*#\\1#p" /config/config.xml); '
-        '[ -n "${key}" ] || exit 9; '
-        'curl -fsS --max-time 20 -H "X-Api-Key: ${key}" '
-        '-o "${REQ_OUT}" "http://127.0.0.1:${REQ_PORT}/api/${REQ_API}/${REQ_EP}"'
-    )
     if run(["docker", "exec",
             "-e", "REQ_PORT=%s" % port, "-e", "REQ_API=%s" % api,
             "-e", "REQ_EP=%s" % endpoint, "-e", "REQ_OUT=%s" % remote,
-            container, "sh", "-c", script], timeout=45) is None:
+            container, "sh", "-c", HTTP_SCRIPT], timeout=45) is None:
         return None
     local = STATE_DIR / ("%s-%s.json" % (container, endpoint.replace("/", "_")))
     if run(["docker", "cp", "%s:%s" % (container, remote), str(local)],
@@ -409,7 +428,15 @@ def collect():
             metrics["success"] = 0
 
     if container_running("chaptarr"):
-        metrics.update(chaptarr_facts())
+        facts = chaptarr_facts()
+        # A source that is up but unreadable has to mark the run
+        # unsuccessful, exactly as prowlarr and readmeabook do below.
+        # Returning {} quietly left collector_success at 1 with the Chaptarr
+        # series absent, which is the failure mode this file is supposed to
+        # be about.
+        if not facts:
+            metrics["success"] = 0
+        metrics.update(facts)
 
     if container_running("readmeabook"):
         facts = readmeabook_facts()
