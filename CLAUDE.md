@@ -118,9 +118,7 @@ network_gateway → rpi_nvme → service_proxy → security_baseline
   → identity        (creates authelia@file; a router naming an unknown
                      middleware is DROPPED, so the service 404s with a
                      perfectly healthy container)
-  → silverbullet → local_ai   (local_ai asserts its own entry in
-                               identity_services, so the identity key and the
-                               role name must be renamed together)
+  → silverbullet → immich
   → media_acquisition → media_library   (acquisition generates the *arr API
                                          keys library wires Seerr to)
   → wifi_portal → dashy
@@ -130,6 +128,25 @@ network_gateway → rpi_nvme → service_proxy → security_baseline
 Adding a module: role + `defaults/main.yml` + `tasks/main.yml` + `README.md`,
 then register it in `available` and list it in `enabled`. See
 `docs/ADDING_MODULES.md`.
+
+**`local_ai` is retired (2026-12-08) but still registered in `available`.** It
+held 3.85 GiB resident plus all 2 GiB of the host's zram swap while having
+served zero requests in its entire life, and having no swap headroom is what
+let one leaking container escalate into a host-wide I/O stall. Re-enabling it
+is one line in `enabled` — do not, without re-measuring host memory first.
+It still asserts its own entry in `identity_services`, so if it ever comes
+back the identity key and the role name must be renamed together. Its
+`identity_services` entries are deliberately left in place while it is
+retired: they are inert (Authelia rules for hostnames nothing serves) and
+keeping them makes restoring it a one-line change.
+
+**De-registering a module stops it DEPLOYING, not RUNNING.** The role stops
+executing, so nothing tears down what the last deploy created and the
+containers keep their restart policy forever — the same orphan trap
+`roles/local_ai` already documents for individual components. Teardown is a
+separate one-shot playbook: `playbooks/local_ai_retire.yml`, idempotent and
+safe to re-run (and worth re-running once after the next monitoring deploy,
+which is when the `ai_observe` network finally has nothing attached).
 
 ### Where variables belong
 
@@ -287,9 +304,25 @@ exits non-zero for NXDOMAIN as well as for a timeout.
 
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
 competes with the gateway for CPU, so quality profiles chase direct play
-(H.264 + AAC, 1080p, reject 2160p/HDR-only/AV1) rather than relying on
+(H.264 + AAC, 1080p, reject 2160p/HDR-only/AV1/VC-1) rather than relying on
 transcoding. Don't "improve" the profiles toward higher quality without
 accounting for that.
+
+**VC-1 is the one codec that cannot be streamed from this host at all**, and
+it is a hard reject for that reason. Nothing decodes it in hardware here and
+no browser or TV app direct-plays it, so it forces a software decode *and* a
+software encode. Measured 2026-12-08 on an **idle** Pi, a 1080p VC-1 REMUX
+transcoded at **0.86x realtime** — 21 fps against the 23.976 needed. Below
+1.0x nothing hides it, and every seek restarts the transcode. HEVC is
+penalised rather than banned because the Pi 5 *does* decode it in hardware;
+don't ban them alike. A VC-1 file already on disk is not fixed by the policy —
+replace it, or play it in VLC / Jellyfin Media Player, which decode it locally
+so Jellyfin streams the file untouched.
+
+**"Video is not smooth" is often not a media fault at all.** The same symptom
+is what host memory exhaustion looks like from the sofa — see the Byparr
+starvation trap under Monitoring. Check `free -m`, iowait and
+`docker ps | grep unhealthy` before touching anything in the media stack.
 
 ### Monitoring
 
@@ -310,6 +343,33 @@ a systemd timer on the host. **Anything writing a `.prom` file into
 that is the seam for future van sensors.
 
 Two severities only: `critical` buzzes, `warning` arrives silently.
+
+**A container starving against its memory cap is worse than one that dies, and
+it is reported only as a warning.** On 2026-12-08 Byparr held three leaked
+`firefox` process trees, sat at 99.5% of its 2 GiB cap with 103,589 `max`
+reclaim events in `memory.events` — and `oom_kill 0`. Nothing killed it, so
+`restart: unless-stopped` never applied and it starved in place for 17 hours.
+
+The cap bounds the container's own memory and nothing else, so the damage is
+global: **the host's only swap device is 2 GiB of zram, which is compressed
+RAM, not disk.** Once it is full there is no overflow left, so the kernel
+evicts file-backed pages instead and they refault immediately — ~230 MB/s of
+reads, 70% iowait, 0% idle, 12–17 processes blocked. What this looks like to a
+user is **video that will not play**, in a module that is not at fault.
+
+Three things to carry forward:
+
+- **`FreyContainerUnhealthy` detected it correctly and silently.** It is a
+  warning, so nothing buzzed. Detection was never the gap; acting on it was.
+  `frey-byparr-guard.timer` now restarts Byparr on `unhealthy`, or on sitting
+  at its ceiling for three consecutive checks (see
+  `roles/media_acquisition/README.md`).
+- **Judge a cap by `memory.peak` and `memory.events`, never by idle
+  `docker stats`.** `oom_kill 0` beside a huge `max` count is the signature of
+  starvation rather than of a healthy limit.
+- **Swap being full is not itself the alert-worthy state — having no headroom
+  is.** Re-measure host memory after *any* module lands; the previous
+  rightsizing was undone by other containers growing around it.
 
 **Unsafe shutdowns are the live hardware concern on this van** — the NVMe's own
 count of times power was cut rather than halted. Every one is a chance of SQLite
@@ -378,7 +438,10 @@ A pure Jinja reference like `"{{ vault_x | default('') }}"` is fine.
   Cloning a live root filesystem is safe on a fresh install, not once databases
   are running. `playbooks/nvme_migrate.yml` is destructive and not part of a
   normal deploy; on an already-migrated Pi it detects that and ends cleanly, so
-  sweeping every playbook in `playbooks/` is safe.
+  sweeping every playbook in `playbooks/` is safe. The same holds for
+  `local_ai_retire.yml` and `rebind_container_limits.yml` — both are one-shot
+  and idempotent. CI now syntax-checks `playbooks/*.yml` by glob, so a new one
+  is covered without editing the workflow.
 - Don't reference anything under `archive/legacy-stack/`. It is the previous
   stack, kept for reference, and is not on the role path.
 - Don't pin a `:latest` image. Everything is version-pinned because an
