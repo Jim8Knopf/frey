@@ -364,3 +364,9 @@
     - media_library.services.readmeabook.enabled | bool
     - not ansible_check_mode
   tags: [media, media_library]
+
+# Last, because it needs jellyfin running: the tool borrows that container's
+# ffmpeg, and runs the encode inside it precisely because its 2-core cap is
+# what keeps a long encode away from the gateway.
+- name: Install the local transcode tool
+  ansible.builtin.import_tasks: transcode.yml

@@ -1,0 +1,93 @@
+---
+# Local transcode tool: makes the handful of files this host cannot stream
+# streamable, offline, one at a time. See the block comment in
+# defaults/main.yml for why it exists and why it runs inside the jellyfin
+# container.
+#
+# The timer is installed but NOT enabled by default. The tool is meant to be
+# run by hand for the known candidates; `transcode.timer_enabled` turns it
+# into a standing job.
+
+- name: Create the transcode state directory
+  ansible.builtin.file:
+    path: "{{ media_library.transcode.state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+  when: media_library.transcode.enabled | bool
+  tags: [media, media_library, transcode]
+
+- name: Create the directory for the transcode environment file
+  ansible.builtin.file:
+    path: /etc/frey
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: media_library.transcode.enabled | bool
+  tags: [media, media_library, transcode]
+
+# Radarr's key, so the unmonitor step can run. 0600 and root-owned: it is the
+# same key that can drive every Radarr endpoint.
+- name: Install the transcode environment file
+  ansible.builtin.template:
+    src: transcode.env.j2
+    dest: /etc/frey/transcode.env
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when: media_library.transcode.enabled | bool
+  tags: [media, media_library, transcode]
+
+- name: Install the transcode tool
+  ansible.builtin.template:
+    src: frey-transcode.py.j2
+    dest: /usr/local/bin/frey-transcode
+    owner: root
+    group: root
+    mode: "0755"
+    validate: "python3 -m py_compile %s"
+  when: media_library.transcode.enabled | bool
+  tags: [media, media_library, transcode]
+
+- name: Install the transcode units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - frey-transcode.service
+    - frey-transcode.timer
+  register: transcode_units
+  when: media_library.transcode.enabled | bool
+  tags: [media, media_library, transcode]
+
+- name: Reload systemd for the transcode units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - media_library.transcode.enabled | bool
+    - transcode_units is changed
+  tags: [media, media_library, transcode]
+
+# Enabled only when asked. `state: stopped` on the disabled path matters:
+# a timer left enabled from an earlier deploy would keep firing the old
+# schedule forever, which is the trap this repo has hit before.
+- name: Set the transcode timer to match the inventory
+  ansible.builtin.systemd_service:
+    name: frey-transcode.timer
+    enabled: "{{ media_library.transcode.timer_enabled | bool }}"
+    state: "{{ 'started' if (media_library.transcode.timer_enabled | bool) else 'stopped' }}"
+  when:
+    - media_library.transcode.enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_library, transcode]
+
+- name: Remove the transcode tool when it is disabled
+  ansible.builtin.include_tasks: transcode_absent.yml
+  when: not (media_library.transcode.enabled | bool)
+  tags: [media, media_library, transcode]

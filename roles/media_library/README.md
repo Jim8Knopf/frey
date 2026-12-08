@@ -193,6 +193,89 @@ curl -sS -H "Host: jellyfin.frey" http://10.20.0.1/Sessions \
 for the Pi's HEVC decoder is partial, and a half-working hwaccel is worse than
 none. The hook is there if you want to experiment.
 
+## Converting The Files That Cannot Be Streamed
+
+Since the Pi cannot transcode in realtime, a file that *needs* transcoding is
+a file that cannot be watched. `frey-transcode` converts those once, offline,
+so every later play is a direct play.
+
+Measured 2026-12-08, three files out of 187 were in that position:
+
+| File | Bitrate | Video | Why it fails |
+| --- | --- | --- | --- |
+| LOTR (1978) | 22.3 Mbps | **VC-1** | no hardware decode *and* no client direct-plays it, so both a software decode and a software encode: **0.886x realtime on an idle Pi** |
+| The Wild Robot | **37.7 Mbps** | h264 | above what the AP can carry |
+| War of the Rohirrim | **29.7 Mbps** | h264 | at the edge of it |
+
+The AP is 2.4 GHz at 20 MHz wide and a client links at 72.2 Mbit/s PHY — call
+it 35–40 Mbit/s of real TCP, shared with the uplink radio. So ~15 Mbps is the
+honest ceiling for comfortable playback, and 37.7 Mbps simply cannot work.
+Re-encoding all three to ~4.5 Mbps H.264 + AAC takes **76 GB to ~12 GB**. The
+storage is a side effect: the NVMe is 23% used with 2.7 TB free.
+
+```bash
+frey-transcode status           # candidates, and what they would become
+frey-transcode run --dry-run    # decide everything, change nothing
+frey-transcode run              # convert up to max_per_run (default 1)
+```
+
+**It runs on the Pi, which is the slow option, because the network is
+slower.** Pulling 28 GB to a laptop over 35 Mbit/s costs ~1.8 h before any
+encoding starts and the result has to come back; the Pi reads and writes the
+same NVMe at GB/s. Even at 0.8x realtime it wins end to end, and it needs
+nobody present.
+
+**It runs ffmpeg inside the jellyfin container**, which is the important
+safety property: that container is capped at 2.0 of the 4 cores, so a
+three-hour encode structurally *cannot* starve the gateway. Note that `nice`
+on a `docker exec` does **not** reach the exec'd process — it nices the
+client — so the nice level is applied inside the container, where
+`/usr/bin/nice` and `/usr/bin/ionice` both exist.
+
+`veryfast` is the preset, and that was measured rather than assumed. On this
+Pi with a 1080p H.264 source at CRF 20: **veryfast 0.829x → 4.4 Mbps, medium
+0.385x → 5.2 Mbps.** `medium` is 2.2× slower *and* produced the bigger file on
+this content, so it buys nothing here.
+
+### What stops it eating a 22 GB original
+
+It deletes the source once it believes the replacement is good, so the
+refusals are the design:
+
+- **Radarr is unmonitored *before* the encode starts.** These are tracked as
+  `Remux-1080p`, at or above the `HD-1080p` profile's cutoff; replacing the
+  file leaves it below that, and a monitored movie below cutoff is one RSS run
+  away from re-downloading the 28 GB original over a metered uplink. If the
+  unmonitor cannot be confirmed, the encode never begins — a two-hour job is
+  not started unless it can be finished safely.
+- **The output must verify**: ffprobe as H.264, carry audio, and match the
+  source duration within `duration_tolerance_s`. A truncated encode is the
+  failure that matters and that is where it shows up.
+- **The swap is two renames on one filesystem**, so there is no window with a
+  half-written file. A crash between them leaves a visible `.frey-old` beside
+  the film, and the next run **refuses to touch that title** until somebody
+  has looked.
+- **It never re-converts its own output.** Every file it writes carries
+  `comment=frey-transcode <date>`, which is also how the "is someone
+  watching?" gate tells our ffmpeg apart from a playback transcode — without
+  that, the tool would see itself and never run.
+- Gates: jellyfin running, no other ffmpeg inside it, load, SoC temperature,
+  free space, and one file per invocation. A skipped run is the normal outcome.
+
+**The filename deliberately does not change.** Rewriting `REMUX VC-1` into
+something truthful would risk breaking the library's match for an operation
+that has already deleted the original, and Jellyfin and ffprobe both report
+the real codec from the container anyway. The truth goes in a
+`.frey-transcode.json` sidecar beside the file, and into
+`media_transcode.prom` as `frey_transcode_candidates`,
+`frey_transcode_saved_bytes_total` and `frey_transcode_failures`.
+
+**The timer ships disabled** (`transcode.timer_enabled: false`). This is a
+one-off cleanup, and the acquisition policy now hard-rejects VC-1, so new
+candidates should be rare enough that running it by hand is the honest answer.
+Only `movies` is scanned: the *arr bookkeeping is implemented for Radarr, and
+episodes measured 8–14 Mbps, under the threshold.
+
 ## Jellyfin 12
 
 This deploys Jellyfin **12.3**, a major jump from the 10.x the archived stack

@@ -328,6 +328,19 @@ is what host memory exhaustion looks like from the sofa — see the solver
 starvation trap under Monitoring. Check `free -m`, iowait and
 `docker ps | grep unhealthy` before touching anything in the media stack.
 
+**A file that needs transcoding is a file that cannot be watched**, so
+`frey-transcode` converts those once, offline, and every later play is a
+direct play. It runs ffmpeg *inside the jellyfin container* — not because that
+is convenient but because the container is capped at 2.0 of 4 cores, so a
+three-hour encode structurally cannot starve the gateway. It runs on the Pi
+rather than a laptop because the 2.4 GHz link is slower than the slow CPU:
+28 GB each way at ~35 Mbit/s costs more than encoding at 0.8x realtime does.
+`veryfast` is measured-best here (`medium` is 2.2x slower and produced a
+*bigger* file). It unmonitors the movie in Radarr **before** encoding, because
+a monitored movie whose file has dropped below the profile cutoff is one RSS
+run away from re-downloading the 28 GB original. Timer ships disabled; see
+`roles/media_library/README.md`.
+
 ### Monitoring
 
 Four independently switchable layers: metrics (Prometheus, node-exporter,
