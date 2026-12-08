@@ -186,6 +186,25 @@ media_acquisition:
     # above a genuinely busy solver (an idle Byparr runs 5 threads, a solve a
     # few hundred) and far below the 90% at which the fork refusals began.
     solver_pids_pct: 80
+    # The same leak seen through memory rather than pids, because the two do
+    # not always arrive together: one browser holding an enormous page fills
+    # the cgroup without filling the pid table, and keeps answering /docs in
+    # milliseconds - so neither the pid arm nor the healthcheck sees it.
+    #
+    # A cap does not kill. Measured 2026-12-08, Byparr held 99.5% of its 2 GiB
+    # with 103,589 reclaim events and `oom_kill 0`: nothing killed it, so
+    # `restart: unless-stopped` never applied and it starved in place for
+    # seventeen hours. The cost landed on the HOST - with zram swap full the
+    # kernel could only evict page cache, which refaulted at ~230 MB/s and
+    # took the Pi to 70% iowait. Video would not play.
+    solver_memory_pct: 97
+    # Consecutive checks at the ceiling before a recreate. Three at the 1min
+    # interval above is ~3 minutes, which cannot be a solve: those were
+    # measured at 52-66s. This number is the one that keeps the guard from
+    # killing real work - Byparr is EXPECTED to reach for its extra GiB
+    # mid-solve, and dropping a solve costs a failed indexer test, which earns
+    # a 24-hour ban.
+    solver_memory_checks: 3
 
   # ---------------------------------------------------------------------------
   # BACKFILL

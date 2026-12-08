@@ -767,6 +767,42 @@ frey-vpn-netns-guard status     # now also reports the solver and its pid count
   stack on purpose when the van is off-grid. New metrics:
   `frey_solver_wedged` and `frey_solver_repairs_total`.
 
+#### The third arm: memory, because a cap does not kill
+
+The same leak arrives through memory as well, and the two do not always come
+together — one browser holding an enormous page fills the cgroup without
+filling the pid table, and keeps answering `/docs` in milliseconds, so neither
+the pid arm nor the healthcheck sees it.
+
+**`oom_kill 0` is the whole problem.** Measured 2026-12-08, Byparr held 99.5%
+of its 2 GiB with **103,589** `max` reclaim events and no kills at all.
+Nothing killed it, so `restart: unless-stopped` never applied, and it starved
+in place for **seventeen hours**.
+
+And the cost landed on the *host*, not the container. With RAM exhausted and
+the only swap device — 2 GiB of **zram**, which is compressed RAM, not disk —
+already full, the kernel had nowhere to overflow to and evicted file-backed
+pages instead. Those refault on the next touch: **~230 MB/s** of reads, **70%
+iowait**, **0% idle**, 12–17 processes blocked. What the van saw was **video
+that would not play** — Jellyfin managed 0.12–0.44x realtime on a file it
+handles at 0.86x when the host is idle. The symptom appeared in a module that
+was not at fault, which is the part worth carrying forward.
+
+So `solver_memory_pct: 97` trips the same recreate — but only after
+`solver_memory_checks: 3` **consecutive** checks. That number is the safety
+property, not a tuning knob: Byparr is *expected* to reach for its extra GiB
+mid-solve, and a real solve was measured at 52–66s, so a single sample proves
+nothing. Three checks a minute apart cannot be one solve, and recreating a
+merely-busy solver drops that solve — which fails an indexer test, which earns
+a 24-hour ban.
+
+The streak advances on the `heal` path only. `status` reports it without
+touching it, so running `status` in a loop can never manufacture a repair, and
+it is cleared after every recreate so a fresh container cannot inherit it.
+Metrics: `frey_solver_at_ceiling_checks` (exported even at 0 — the useful
+reading is the trend toward the threshold, visible well before anything else
+reports a fault) and `frey_solver_memory_ratio`.
+
 And **the gate no longer tests an indexer whose solver is down.** A test that
 cannot pass is not a test, it is a 24-hour ban. The skip is narrow —
 everything that does not need the solver still revalidates and still clears
