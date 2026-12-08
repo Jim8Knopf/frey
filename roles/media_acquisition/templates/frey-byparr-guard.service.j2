@@ -1,0 +1,21 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Restart Byparr when it wedges against its memory ceiling
+Documentation=file:///usr/local/bin/frey-byparr-guard
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frey-byparr-guard heal
+# A failed restart is retried by the next timer firing rather than left as a
+# failed unit. The guard exits non-zero only when `docker restart` itself
+# failed, which on this host means the daemon was busy - transient by nature.
+SuccessExitStatus=0 1
+# One `docker restart` of a single container. Byparr's own stop timeout plus
+# a browser teardown fits inside this with room to spare; longer than this
+# means the daemon is wedged, and a wedged run must not overlap the next.
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

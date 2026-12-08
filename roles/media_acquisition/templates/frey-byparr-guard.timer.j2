@@ -1,0 +1,19 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Re-check that Byparr is not wedged against its memory ceiling
+Documentation=file:///usr/local/bin/frey-byparr-guard
+
+[Timer]
+# After the stack has had a chance to come up, and after Byparr's own
+# start_period of 120s, so the first run never reads a container that is
+# still legitimately starting as unhealthy.
+OnBootSec=5min
+# The leak this watches took 17 hours to become unbearable, so this does not
+# need to be fast - it needs to not be never. The cost of a firing is one
+# `docker inspect` and two cgroup file reads.
+OnUnitActiveSec={{ media_acquisition.byparr_guard.interval }}
+AccuracySec=30s
+Unit=frey-byparr-guard.service
+
+[Install]
+WantedBy=timers.target

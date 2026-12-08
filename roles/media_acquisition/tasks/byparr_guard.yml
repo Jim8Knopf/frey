@@ -1,0 +1,78 @@
+---
+# Repair for the fault that cost the van a usable evening on 2026-12-07:
+# Byparr leaked three browser process trees, parked its 2 GiB cgroup at 99.5%
+# with `oom_kill 0`, and starved in place for 17 hours. Because the cap bounds
+# only Byparr's own memory, the damage landed on the host - swap full, page
+# cache evicted, ~230 MB/s of refaults, 70% iowait - and Jellyfin could only
+# transcode at 0.12-0.44x realtime.
+#
+# Byparr's own healthcheck reported it correctly the whole time. The missing
+# piece was never detection, it was that `FreyContainerUnhealthy` is a warning
+# and warnings arrive silently. This acts on it.
+- name: Install the Byparr guard
+  ansible.builtin.template:
+    src: frey-byparr-guard.sh.j2
+    dest: /usr/local/bin/frey-byparr-guard
+    owner: root
+    group: root
+    mode: "0755"
+    validate: "bash -n %s"
+  when: media_acquisition.services.byparr.enabled | bool and media_acquisition.byparr_guard.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Install the Byparr guard units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - frey-byparr-guard.service
+    - frey-byparr-guard.timer
+  register: byparr_guard_units
+  when: media_acquisition.services.byparr.enabled | bool and media_acquisition.byparr_guard.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Reload systemd for the Byparr guard
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - media_acquisition.services.byparr.enabled | bool
+    - media_acquisition.byparr_guard.enabled | bool
+    - byparr_guard_units is changed
+  tags: [media, media_acquisition]
+
+- name: Enable the Byparr guard timer
+  ansible.builtin.systemd_service:
+    name: frey-byparr-guard.timer
+    enabled: true
+    state: started
+  when:
+    - media_acquisition.services.byparr.enabled | bool
+    - media_acquisition.byparr_guard.enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_acquisition]
+
+# Deliberately `status` and not `heal`. A deploy has just recreated Byparr, so
+# any streak is meaningless and an `unhealthy` reading is far more likely to be
+# a container still inside its 120s start_period than a wedged one. Restarting
+# it here would also drop a solve a *arr may be waiting on. The first timer
+# firing is five minutes away and that is soon enough for a fault that takes
+# hours to build - but writing the metric now means monitoring is never blind
+# between the deploy and that first run.
+- name: Record the Byparr guard's opening assessment
+  ansible.builtin.command: /usr/local/bin/frey-byparr-guard status
+  register: byparr_guard_status
+  changed_when: false
+  failed_when: false
+  when:
+    - media_acquisition.services.byparr.enabled | bool
+    - media_acquisition.byparr_guard.enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the Byparr guard when it is disabled
+  ansible.builtin.include_tasks: byparr_guard_absent.yml
+  when: not (media_acquisition.services.byparr.enabled | bool and media_acquisition.byparr_guard.enabled | bool)
+  tags: [media, media_acquisition]

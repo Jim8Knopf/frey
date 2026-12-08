@@ -20,6 +20,9 @@
 - name: Keep the download clients in the VPN namespace
   ansible.builtin.import_tasks: vpn_netns_guard.yml
 
+- name: Keep Byparr from starving against its memory ceiling
+  ansible.builtin.import_tasks: byparr_guard.yml
+
 - name: Keep the indexer hostnames in the VPN DNS cache
   ansible.builtin.import_tasks: vpn_dns_warm.yml
 

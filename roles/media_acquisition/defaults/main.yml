@@ -174,6 +174,42 @@ media_acquisition:
     lock_file: /run/frey-riseup-renew.lock
 
   # ---------------------------------------------------------------------------
+  # BYPARR GUARD
+  #
+  # Byparr drives real browser engines, and they leak. Measured 2026-12-08 it
+  # held THREE live firefox process trees, parking its 2 GiB cgroup at 99.5%
+  # with 103,589 reclaim events and - the part that matters - `oom_kill 0`.
+  # Nothing killed it, so nothing restarted it, and it starved in place.
+  #
+  # A cap bounds Byparr's own memory and nothing else. The host had 173 MiB
+  # free and its only swap device (2 GiB of zram, which is compressed RAM) was
+  # 100% full, so the kernel evicted file-backed pages instead and they
+  # refaulted immediately: ~230 MB/s of reads, 70% iowait, 0% idle. Jellyfin
+  # transcoded at 0.12-0.44x realtime and video would not play. Restarting
+  # Byparr alone restored 97.6% idle.
+  #
+  # Byparr's healthcheck caught it and FreyContainerUnhealthy fired - at
+  # severity warning, which arrives silently, so it sat unread for 17 hours.
+  # This guard is what acts on that signal. See frey-byparr-guard.sh.j2.
+  byparr_guard:
+    enabled: true
+    # Every two minutes. Deliberately slower than the namespace guard: the
+    # fault takes hours to build, and a restart is far from free - it drops
+    # any solve in flight.
+    interval: 2min
+    # Percent of the cgroup limit that counts as "at the ceiling".
+    memory_percent: 97
+    # Consecutive checks at the ceiling before a restart. 3 at 2min is ~6
+    # minutes, which cannot be a legitimate solve: those were measured at
+    # 52-66s. This is the number that keeps the guard from killing real work.
+    memory_checks: 3
+    # The Riseup helper's lock, shared for the same reason the namespace guard
+    # shares it: Byparr is one of the `service:gluetun` clients that both the
+    # helper and that guard recreate, and restarting it underneath either of
+    # them is the one way this could do harm.
+    lock_file: /run/frey-riseup-renew.lock
+
+  # ---------------------------------------------------------------------------
   # BACKFILL
   #
   # Nothing in any *arr ever searches the back catalogue: RSS Sync only shows
@@ -1144,12 +1180,28 @@ media_acquisition:
   # competes with the gateway for CPU. Which codec a release carries therefore
   # decides whether a play is free or expensive.
   #
-  # The two are deliberately NOT treated alike:
+  # The three are deliberately NOT treated alike:
   #
   #   AV1  has no hardware decode on a Pi 5 at all, so it is expensive even
   #        to direct-play. -10000 against a profile minimum of 0 means no
   #        realistic score can rescue it: it is effectively a hard reject,
   #        which is what CLAUDE.md asks for.
+  #
+  #   VC-1 is the worst case on this host and is also a hard reject. It has no
+  #        hardware decode on a Pi 5, AND no browser or TV app can direct-play
+  #        it, so it is the one codec that forces BOTH a software decode and a
+  #        software encode on every client. Measured 2026-12-08 on an
+  #        otherwise idle Pi, a 1080p VC-1 BluRay REMUX transcoded at 0.86x
+  #        realtime - 21 fps against the 23.976 the stream needs. Under load
+  #        the same file managed 0.12-0.44x. Below 1.0x there is no buffer
+  #        depth that hides it: playback stalls, the viewer seeks, and each
+  #        seek restarts the transcode from scratch.
+  #
+  #        This is not hypothetical. One VC-1 file reached the library, it was
+  #        the first one somebody tried to watch, and it produced eight
+  #        abandoned transcodes in half an hour. Of 187 files in the library
+  #        it was the only VC-1, so rejecting it costs nothing and bans no
+  #        release anyone would want.
   #
   #   HEVC/x265 DOES decode in hardware here. It direct-plays fine to a TV or
   #        a Jellyfin app; only browsers cannot take it and force a transcode.
@@ -1166,6 +1218,7 @@ media_acquisition:
   #   no language match + x265     = -200  -> rejected, which is correct for
   #                                           a release we cannot identify
   #   anything + AV1               < -9000 -> rejected
+  #   anything + VC-1              < -9000 -> rejected
   #
   # Raising the x265 penalty past the primary language score turns it from a
   # preference into a ban. That is the one number to be careful with.
@@ -1181,6 +1234,14 @@ media_acquisition:
         # Word-boundary anchored so "AV1" inside a hash or a group name does
         # not match.
         pattern: "\\bAV1\\b"
+        score: -10000
+      - name: Frey VC-1
+        # The leading \b is what keeps this off H.264: "AVC" and "AVC-1080p"
+        # both contain "VC", but the V is preceded by a word character so the
+        # boundary fails. The trailing \b likewise stops "VC-1080p" matching
+        # on its leading 1. Separator optional, because release names arrive
+        # dot-separated as often as hyphenated.
+        pattern: "\\bVC[-. ]?1\\b"
         score: -10000
       - name: Frey HEVC
         pattern: "\\b([xh][. ]?265|HEVC)\\b"

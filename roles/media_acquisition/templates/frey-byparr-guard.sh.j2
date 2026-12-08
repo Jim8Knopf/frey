@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# =============================================================================
+# frey-byparr-guard - restart Byparr when it wedges against its memory ceiling
+# Managed by Ansible role: media_acquisition. Do not edit on the Pi.
+# =============================================================================
+#
+# THE FAULT THIS REPAIRS
+#
+# Byparr drives real browser engines to clear Cloudflare interstitials. Those
+# browsers leak: measured 2026-12-08 there were THREE live `firefox` process
+# trees inside one Byparr container, which held its 2 GiB cgroup at 99.5% of
+# the cap with 103,589 `max` reclaim events recorded in memory.events -- and
+# `oom_kill 0`. That last number is the whole problem. The container never
+# dies, so nothing restarts it; it simply starves forever.
+#
+# WHY A PER-CONTAINER CAP DOES NOT CONTAIN THIS
+#
+# mem_limit bounds Byparr's own anon memory, and that is all it bounds. The
+# damage is global. With host RAM exhausted and the only swap device -- 2 GiB
+# of zram, which is compressed RAM, not disk -- already 100% full, the kernel
+# had nowhere to overflow to, so it fell back to evicting file-backed pages.
+# Those refault the instant they are touched again, which on 2026-12-08 meant
+# a sustained ~230 MB/s read storm off the NVMe, 70% iowait and 0% idle, with
+# 12-17 processes permanently blocked on I/O.
+#
+# What the van saw was video that would not play. Jellyfin's software
+# transcode of a 1080p file dropped to 0.12-0.44x realtime -- 3 to 11 fps
+# against the 24 it needed -- and produced eight abandoned transcodes in half
+# an hour. Restarting Byparr alone took iowait from 70% to 0%, idle from 0% to
+# 97.6%, and the same transcode back to 0.86x. Nothing else was touched.
+#
+# WHY NOTHING CAUGHT IT
+#
+# Byparr's own healthcheck DID catch it. It probes /docs, which answers
+# instantly on a working container, so going unhealthy means the HTTP server
+# could not answer inside 15s -- it was genuinely wedged. `FreyContainerUnhealthy`
+# fired as designed. But that alert is `severity: warning`, and by this
+# repo's convention a warning arrives silently. So the signal existed,
+# was correct, and sat unread for 17 hours while the van had no usable video.
+#
+# This closes that gap the way the VPN namespace guard closes its own: watch
+# the invariant, repair it unattended, and report through metrics rather than
+# relying on anybody reading an alert.
+#
+# WHAT COUNTS AS WEDGED
+#
+# Two independent triggers, because each misses a case the other catches:
+#
+#   unhealthy      Docker's own verdict. Already debounced - the healthcheck
+#                  retries 3 times at 60s before it flips - so this is never
+#                  a single slow probe. This is what yesterday looked like.
+#
+#   at the ceiling for several consecutive checks. A leak that still answers
+#                  /docs quickly would stay healthy while thrashing the host,
+#                  which the first trigger would miss entirely. The
+#                  consecutive requirement is what keeps a legitimate solve
+#                  safe: Byparr is EXPECTED to reach for the extra GiB
+#                  mid-solve, and a real solve takes 52-66s, far short of
+#                  {{ media_acquisition.byparr_guard.memory_checks }} checks
+#                  {{ media_acquisition.byparr_guard.interval }} apart.
+#
+# Never restarting a container that is merely busy is the whole design
+# constraint here. Killing a solve in progress makes an indexer fail its
+# test, and a failed indexer test is how Prowlarr earns a 24h ban.
+#
+# RUN IT BY HAND
+#
+#   frey-byparr-guard status   report, change nothing
+#   frey-byparr-guard heal     restart if wedged (the timer's mode)
+# =============================================================================
+set -uo pipefail
+
+CONTAINER="{{ media_acquisition.services.byparr.container_name | default('byparr') }}"
+METRIC_DIR="{{ frey.base_dir }}/metrics/textfile"
+METRIC_FILE="${METRIC_DIR}/media_byparr_guard.prom"
+# Deliberately the Riseup helper's lock, the same one the VPN namespace guard
+# takes. Byparr runs with `network_mode: service:gluetun`, so it is one of the
+# services BOTH of those recreate at the end of a tunnel rebuild. Restarting
+# it underneath either of them is the one way this guard could do harm.
+LOCK="{{ media_acquisition.byparr_guard.lock_file | default('/run/frey-riseup-renew.lock') }}"
+STATE_DIR="${FREY_BYPARR_GUARD_STATE_DIR:-/run/frey-byparr-guard}"
+AT_CEILING_COUNT="${STATE_DIR}/at_ceiling"
+REPAIR_COUNT="${STATE_DIR}/repairs"
+# Overridable so the tests can drive the cgroup reads against a fixture tree.
+# Nothing in production sets either.
+PROC_DIR="${FREY_BYPARR_GUARD_PROC:-/proc}"
+CGROUP_DIR="${FREY_BYPARR_GUARD_CGROUP:-/sys/fs/cgroup}"
+
+MEM_PERCENT="{{ media_acquisition.byparr_guard.memory_percent }}"
+MEM_CHECKS="{{ media_acquisition.byparr_guard.memory_checks }}"
+
+log() { logger -t frey-byparr-guard -- "$*"; [ -t 1 ] && echo "$*"; }
+
+mkdir -p "${STATE_DIR}" 2>/dev/null || true
+
+read_counter() {
+  local file="$1" value=0
+  [ ! -r "${file}" ] || read -r value < "${file}" || value=0
+  [[ "${value}" =~ ^[0-9]+$ ]] || value=0
+  printf '%s' "${value}"
+}
+
+# -----------------------------------------------------------------------------
+# Reading the container
+#
+# One `docker inspect` for health and pid together, because this runs forever
+# on a Pi that is usually also transcoding. Health is read from
+# .State.Health.Status, which is the empty string on a container with no
+# healthcheck - treated as "not unhealthy" rather than as a fault, so this
+# never fights a Byparr deployed without one.
+# -----------------------------------------------------------------------------
+
+HEALTH=""
+PID=0
+
+read_container() {
+  local out
+  out="$(docker inspect -f \
+    '{% raw %}{{.State.Health.Status}} {{.State.Pid}}{% endraw %}' \
+    "${CONTAINER}" 2>/dev/null)" || return 1
+  [ -n "${out}" ] || return 1
+  read -r HEALTH PID <<< "${out}"
+  [[ "${PID:-0}" =~ ^[0-9]+$ ]] || PID=0
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# Memory, read from the cgroup rather than from `docker stats`
+#
+# The cgroup path comes out of /proc/<pid>/cgroup rather than being assembled
+# from a slice name, because the layout differs between the systemd and
+# cgroupfs drivers and guessing it is how a collector silently reports zero
+# forever. memory.max is the literal string "max" on an uncapped container,
+# which is not a number and must not be divided by.
+#
+# Returns the usage ratio in hundredths, as an integer, because this is bash.
+# -----------------------------------------------------------------------------
+
+memory_ratio_pct() {
+  local rel cur max
+  [ "${PID}" != "0" ] || return 1
+  rel="$(awk -F: '$1=="0" {print $3; exit}' "${PROC_DIR}/${PID}/cgroup" 2>/dev/null)" || return 1
+  [ -n "${rel}" ] || return 1
+  cur="$(cat "${CGROUP_DIR}${rel}/memory.current" 2>/dev/null)" || return 1
+  max="$(cat "${CGROUP_DIR}${rel}/memory.max" 2>/dev/null)" || return 1
+  [[ "${cur}" =~ ^[0-9]+$ ]] || return 1
+  # Uncapped: there is no ceiling to be parked against, so there is no fault
+  # of this kind to detect.
+  [[ "${max}" =~ ^[0-9]+$ ]] || return 1
+  [ "${max}" -gt 0 ] || return 1
+  printf '%s' "$(( cur * 100 / max ))"
+}
+
+# -----------------------------------------------------------------------------
+# Metrics
+#
+# Written only when the textfile directory exists, so this keeps working with
+# monitoring switched off and never creates monitoring's directories for it.
+# -----------------------------------------------------------------------------
+
+emit_metrics() {
+  local wedged="$1" state="$2" pct="$3" streak="$4" repairs
+  [ -d "${METRIC_DIR}" ] || return 0
+  repairs="$(read_counter "${REPAIR_COUNT}")"
+  {
+    echo "# HELP frey_byparr_wedged Byparr is unhealthy or parked against its memory ceiling."
+    echo "# TYPE frey_byparr_wedged gauge"
+    echo "frey_byparr_wedged ${wedged}"
+    echo "# HELP frey_byparr_memory_ratio Byparr cgroup usage as a fraction of its limit."
+    echo "# TYPE frey_byparr_memory_ratio gauge"
+    echo "frey_byparr_memory_ratio $(awk "BEGIN {printf \"%.4f\", ${pct}/100}")"
+    echo "# HELP frey_byparr_at_ceiling_checks Consecutive checks spent at the memory ceiling."
+    echo "# TYPE frey_byparr_at_ceiling_checks gauge"
+    echo "frey_byparr_at_ceiling_checks ${streak}"
+    echo "# HELP frey_byparr_guard_repairs_total Times the guard has restarted Byparr."
+    echo "# TYPE frey_byparr_guard_repairs_total counter"
+    echo "frey_byparr_guard_repairs_total ${repairs}"
+    echo "# HELP frey_byparr_guard_state Outcome of the last run."
+    echo "# TYPE frey_byparr_guard_state gauge"
+    for s in absent stopped ok wedged repaired failed; do
+      echo "frey_byparr_guard_state{state=\"${s}\"} $([ "${s}" = "${state}" ] && echo 1 || echo 0)"
+    done
+  } > "${METRIC_FILE}.tmp" 2>/dev/null && mv "${METRIC_FILE}.tmp" "${METRIC_FILE}" 2>/dev/null
+}
+
+# -----------------------------------------------------------------------------
+# Assessment
+#
+# Sets REASON to the trigger that fired, or leaves it empty. Maintains the
+# consecutive at-ceiling streak on disk, because a single sample cannot tell a
+# leak from a solve.
+# -----------------------------------------------------------------------------
+
+REASON=""
+PCT=0
+STREAK=0
+
+assess() {
+  local streak
+  REASON=""
+  PCT=0
+  STREAK=0
+
+  PCT="$(memory_ratio_pct)" || PCT=0
+  streak="$(read_counter "${AT_CEILING_COUNT}")"
+
+  if [ "${PCT}" -ge "${MEM_PERCENT}" ]; then
+    streak=$(( streak + 1 ))
+  else
+    streak=0
+  fi
+  printf '%s\n' "${streak}" > "${AT_CEILING_COUNT}" 2>/dev/null || true
+  STREAK="${streak}"
+
+  # Docker's own verdict first: it is the signal that was already correct and
+  # already ignored, and it needs no corroboration.
+  if [ "${HEALTH}" = "unhealthy" ]; then
+    REASON="unhealthy"
+    return 0
+  fi
+
+  if [ "${streak}" -ge "${MEM_CHECKS}" ]; then
+    REASON="at-ceiling-for-${streak}-checks"
+    return 0
+  fi
+
+  return 0
+}
+
+repair() {
+  local repairs rc
+  log "restarting ${CONTAINER}: ${REASON}"
+  # The lock is shared with the tunnel rebuild path on purpose; if that is
+  # mid-recreate, skip this firing rather than queue behind it. The next tick
+  # repairs it, and by then the rebuild will have recreated Byparr anyway.
+  #
+  # rc is captured on its own line, NOT inside `if ! flock ...`, because
+  # inside that branch $? is the status of the negation and is always 0 --
+  # which would make the lock-skip case below unreachable.
+  flock -n -E 75 "${LOCK}" docker restart "${CONTAINER}" >/dev/null 2>&1
+  rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    if [ "${rc}" = 75 ]; then
+      log "skipped: the tunnel rebuild holds the lock"
+      emit_metrics 1 wedged "${PCT}" "${STREAK}"
+      return 0
+    fi
+    log "restart of ${CONTAINER} failed"
+    emit_metrics 1 failed "${PCT}" "${STREAK}"
+    return 1
+  fi
+  repairs="$(read_counter "${REPAIR_COUNT}")"
+  printf '%s\n' "$(( repairs + 1 ))" > "${REPAIR_COUNT}" 2>/dev/null || true
+  # A fresh container starts from nothing, so the streak must not carry over
+  # and immediately re-trigger on the next tick.
+  printf '0\n' > "${AT_CEILING_COUNT}" 2>/dev/null || true
+  log "restarted ${CONTAINER}"
+  emit_metrics 0 repaired "${PCT}" 0
+  return 0
+}
+
+main() {
+  local mode="${1:-status}"
+
+  if ! read_container; then
+    # Byparr switched off, or the stack not up yet. Not a fault.
+    emit_metrics 0 absent 0 0
+    [ "${mode}" = "status" ] && echo "byparr: absent"
+    return 0
+  fi
+
+  if [ "${PID}" = "0" ]; then
+    # Stopped on purpose by the download gate when the van is off-grid.
+    # Starting it here would be acting behind the gate's back.
+    emit_metrics 0 stopped 0 0
+    [ "${mode}" = "status" ] && echo "byparr: stopped"
+    return 0
+  fi
+
+  assess
+
+  if [ "${mode}" = "status" ]; then
+    printf 'byparr: health=%s memory=%s%% of limit at-ceiling-checks=%s repairs=%s\n' \
+      "${HEALTH:-none}" "${PCT}" "${STREAK}" "$(read_counter "${REPAIR_COUNT}")"
+    if [ -n "${REASON}" ]; then
+      echo "verdict: WEDGED (${REASON}) - 'frey-byparr-guard heal' would restart it"
+      emit_metrics 1 wedged "${PCT}" "${STREAK}"
+    else
+      echo "verdict: ok"
+      emit_metrics 0 ok "${PCT}" "${STREAK}"
+    fi
+    return 0
+  fi
+
+  if [ -z "${REASON}" ]; then
+    emit_metrics 0 ok "${PCT}" "${STREAK}"
+    return 0
+  fi
+
+  repair
+}
+
+main "$@"

@@ -705,6 +705,58 @@ The same shape as the rest of this file: **a setting correct on disk is not
 the setting the kernel is running**, and here, a container correct in
 `docker inspect` is not a container on the network you think it is.
 
+### Byparr starves against its cap instead of dying, and it takes the host with it
+
+**A container pinned at its memory limit is worse than one that gets killed.**
+Measured 2026-12-08, Byparr held **three** live `firefox` process trees at
+once. Its cgroup sat at 99.5% of the 2 GiB cap with **103,589** `max` reclaim
+events in `memory.events` — and `oom_kill 0`. That last number is the whole
+problem: nothing killed it, so nothing restarted it, and `restart: unless-stopped`
+never came into play. It starved in place for **17 hours**.
+
+**The cap does not contain the damage, because the damage is not local.**
+`mem_limit` bounds Byparr's own anon memory and nothing else. The host had
+173 MiB free and its only swap device — 2 GiB of **zram**, which is compressed
+RAM, not disk — was 100% full, so the kernel had nowhere to overflow to and
+fell back to evicting file-backed pages. Those refault the moment they are
+touched again: a sustained **~230 MB/s** of reads, **70% iowait**, **0% idle**,
+and 12–17 processes permanently blocked on I/O.
+
+What the van saw was **video that would not play**, which is the point worth
+carrying forward — the symptom appeared in a module that was not at fault.
+Jellyfin's software transcode of a 1080p file ran at **0.12–0.44x realtime**
+and produced eight abandoned transcodes in half an hour. `docker restart byparr`
+alone took iowait to 0%, idle to 97.6%, and the same transcode to 0.86x.
+Nothing else was touched.
+
+**Detection was never the gap.** Byparr's healthcheck probes `/docs`, which
+answers instantly on a working container, so going unhealthy means the HTTP
+server could not answer within 15s — it was genuinely wedged, and
+`FreyContainerUnhealthy` fired correctly. But that alert is `severity: warning`,
+and by this repo's convention a warning arrives silently. **The signal existed,
+was right, and sat unread.** `frey-byparr-guard.timer` is what acts on it:
+
+| Trigger | What it catches |
+| --- | --- |
+| `unhealthy` | Docker's own verdict, already debounced by 3×60s retries. This is what 2026-12-07 looked like. |
+| at `byparr_guard.memory_percent` for `memory_checks` consecutive runs | A leak that still answers `/docs` quickly, which would stay healthy while thrashing the host. |
+
+**The negative case is the design constraint.** Byparr is *expected* to reach
+for the extra GiB mid-solve, and a real solve was measured at 52–66s. So
+sitting at the ceiling is never enough on its own — it has to persist across
+three checks two minutes apart. Restarting a container that is merely busy
+drops a solve, and a dropped solve is a failed indexer test, which is how
+Prowlarr earns a 24-hour ban.
+
+It takes **the Riseup helper's lock**, the same one the namespace guard uses,
+because Byparr is a `service:gluetun` client that both of those recreate at the
+end of a tunnel rebuild — restarting it underneath either of them is the one way
+this guard could do harm. On contention it skips and lets the next tick handle it.
+
+`frey-byparr-guard status` reports health, cgroup usage, the current streak and
+the repair count, and changes nothing. Metrics land as
+`media_byparr_guard.prom`.
+
 ### Making sure what was requested actually arrives
 
 **No *arr ever searches its own back catalogue.** The only recurring
@@ -960,7 +1012,7 @@ run retries the moment DNS returns instead of waiting out
 
 **The Pi 5 has no video encoder**, so every Jellyfin transcode is software and
 competes with the gateway for CPU. Which codec a release carries decides
-whether a play is free or expensive, and the two problem codecs are *not*
+whether a play is free or expensive, and the problem codecs are *not*
 treated alike:
 
 | codec | Pi 5 hardware | policy | score |
@@ -968,12 +1020,36 @@ treated alike:
 | H.264 | decode | preferred | 0 (wins on the language score alone) |
 | HEVC / x265 | **decode works** | penalised, not banned | −200 |
 | AV1 | none at all | effectively rejected | −10000 |
+| VC-1 | none at all, **and no client direct-plays it** | effectively rejected | −10000 |
 
 HEVC direct-plays to a TV or a Jellyfin app; only browsers cannot take it and
 force a transcode. AV1 has no hardware decode here at all. And banning both
 would have been actively harmful: measured 2026-12-07, the **only** 1080p
 releases of Merlin on the configured indexers were x265 and AV1, so a blanket
 reject would have made 65 wanted episodes permanently unobtainable.
+
+**VC-1 is the worst case on this host, and it is worth knowing why.** It is
+the one codec that forces *both* a software decode and a software encode on
+every client, because nothing decodes it in hardware here and no browser or TV
+app will take it. Measured 2026-12-08 on an otherwise **idle** Pi, a 1080p
+VC-1 BluRay REMUX transcoded at **0.86x realtime** — 21 fps against the 23.976
+the stream needs. Under the memory-pressure fault described above, the same
+file managed **0.12–0.44x**. Below 1.0x there is no buffer depth that hides it:
+playback stalls, the viewer seeks, and every seek restarts the transcode from
+scratch — eight abandoned transcodes in half an hour, in the one case that
+reached the library.
+
+This is the whole reason the policy exists: of 187 files in the library exactly
+**one** was VC-1, and it was the first one somebody tried to watch. Rejecting
+it costs nothing and bans no release anyone would want. Note that the
+`\bVC[-. ]?1\b` pattern is anchored specifically to stay off H.264 — `AVC` and
+`AVC-1080p` both contain `VC`, and a looser pattern would quietly reject the
+codec the policy most wants.
+
+A VC-1 file already on disk is **not** fixed by any of this; the policy only
+governs what gets grabbed next. Replace it with an H.264 release, or play it in
+a client that decodes VC-1 locally (VLC, Jellyfin Media Player) so Jellyfin
+streams the file untouched.
 
 **The arithmetic matters**, because custom format scores are additive with the
 language scores and the profile minimum is 0:
@@ -983,6 +1059,7 @@ English (+500) + x265 (-200) =  +300  -> allowed, ranked below H.264
 German  (+300) + x265 (-200) =  +100  -> allowed
 no language match + x265     =  -200  -> rejected
 anything        + AV1        < -9000  -> rejected
+anything        + VC-1       < -9000  -> rejected
 ```
 
 Raising the x265 penalty past the primary language score silently turns a

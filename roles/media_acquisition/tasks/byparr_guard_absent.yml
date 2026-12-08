@@ -1,0 +1,33 @@
+---
+# Turning the guard off must actually remove it. A disabled feature that
+# leaves its timer enabled on the Pi keeps running the old script forever,
+# which is how this repo has been bitten before -- a setting correct in the
+# inventory is not a setting the host is obeying.
+- name: Stop and disable the Byparr guard timer
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - frey-byparr-guard.timer
+  failed_when: false
+  when: not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the Byparr guard files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/frey-byparr-guard.timer
+    - /etc/systemd/system/frey-byparr-guard.service
+    - /usr/local/bin/frey-byparr-guard
+    - "{{ frey.base_dir }}/metrics/textfile/media_byparr_guard.prom"
+  register: byparr_guard_removed
+  tags: [media, media_acquisition]
+
+- name: Reload systemd after removing the Byparr guard
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: byparr_guard_removed is changed
+  tags: [media, media_acquisition]
