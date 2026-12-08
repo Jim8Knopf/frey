@@ -366,6 +366,36 @@ class TranscodeTest(unittest.TestCase):
         self.run_tool("run")
         self.assertEqual(len(self.encodes()), 1)
 
+    def test_jellyfins_own_argv_is_not_a_transcode(self):
+        """The regression that nearly shipped a gate which could never pass.
+
+        The Jellyfin server itself runs as
+
+            /usr/bin/jellyfin --ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg
+
+        so a substring test for "ffmpeg" is true on an idle host, forever.
+        Caught 2026-12-08 on the first live `status`, with an empty transcode
+        directory. This is that exact line.
+        """
+        film = self.add_film("Idle.mkv", bitrate=20_000_000)
+        self.write_scenario(
+            [film],
+            ps_output="PID\n/usr/bin/jellyfin "
+                      "--ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg")
+        self.run_tool("run")
+        self.assertEqual(len(self.encodes()), 1,
+                         "the server's own argv was read as a transcode")
+
+    def test_ffprobe_is_not_a_transcode(self):
+        """ffprobe lives in a directory called jellyfin-ffmpeg, so its path
+        contains the string too."""
+        film = self.add_film("Probing.mkv", bitrate=20_000_000)
+        self.write_scenario(
+            [film],
+            ps_output="/usr/lib/jellyfin-ffmpeg/ffprobe -v error /data/x.mkv")
+        self.run_tool("run")
+        self.assertEqual(len(self.encodes()), 1)
+
     def test_jellyfin_down_defers_the_encode(self):
         film = self.add_film("NoJF.mkv", bitrate=20_000_000)
         self.write_scenario([film], jellyfin_running=False)

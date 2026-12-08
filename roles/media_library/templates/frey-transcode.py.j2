@@ -246,14 +246,27 @@ def find_candidates():
 def jellyfin_busy():
     """True when jellyfin is already running an ffmpeg that is not ours.
 
-    Our own encode carries the marker in its argv, which is how it is told
-    apart -- without that, the tool would see itself and refuse to continue.
+    MATCH ON argv[0], NOT ON THE WHOLE LINE. The Jellyfin server itself runs as
+
+        /usr/bin/jellyfin --ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg
+
+    so any line containing the string "ffmpeg" is always present, and a
+    substring test made this gate permanently true -- the tool would never
+    have run once. Found 2026-12-08 on the first live `status`, against an
+    idle host with an empty transcode directory. The encoder's own path also
+    contains the directory `jellyfin-ffmpeg`, so even looking for
+    "jellyfin-ffmpeg/ffmpeg" would match ffprobe's path.
+
+    Only a process whose executable IS ffmpeg counts. Our own encode carries
+    the marker in its argv, which is how it is told apart -- without that the
+    tool would see itself and refuse to continue.
     """
     rc, out = run(["docker", "exec", JELLYFIN, "ps", "-eo", "args"], timeout=60)
     if rc != 0:
         return False
     for line in out.splitlines():
-        if "ffmpeg" not in line:
+        argv0 = line.strip().split(" ", 1)[0]
+        if os.path.basename(argv0) != "ffmpeg":
             continue
         if MARKER in line:
             continue
