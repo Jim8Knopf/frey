@@ -62,6 +62,72 @@
     - media
     - media_acquisition
 
+# -----------------------------------------------------------------------------
+# Repair directories the apps cannot write into
+#
+# The task above owns the directories Ansible knows the names of. Everything
+# below them is created at run time by whichever app got there first -- an
+# author folder, a series folder -- and the tree is SHARED: Chaptarr imports
+# into it, ReadMeABook organises into it, Audiobookshelf reads it, and a bulk
+# library copy over SSH writes into it as root.
+#
+# That last one is the problem. Measured 2026-12-08: 130 directories under
+# media/audiobooks were `root:media` mode 2755 -- group-owned correctly, with
+# the group WRITE bit missing -- so uid 63342 could not create anything inside
+# them. ReadMeABook reported
+# `EACCES: permission denied, mkdir '/data/media/audiobooks/Dan Willis/Arcane
+# Casebook/Thicker Than Water B0H2KD3LDM'. Max retries (5) exceeded.` and gave
+# up on the request, while every container stayed up and healthy and fifteen
+# other authors imported perfectly.
+#
+# Deliberately a `find` and not `file: recurse: yes`: this tree holds tens of
+# thousands of files (one author alone has 1717) and recursing it in Ansible on
+# every deploy costs minutes. `find` with these predicates visits directories
+# only and matches nothing once the tree is clean.
+#
+# The repair is then ONE batched command rather than a loop over the matches,
+# and that detail is worth keeping. The first version looped `file:` over
+# every match, which is a separate module round trip each -- with the backlog
+# this found on its first run it sat in that one task for several minutes on a
+# radio link. `find -exec ... +` does the same work in a single pass.
+#
+# Files are left alone on purpose. A non-group-writable FILE breaks nothing
+# here -- hardlinking needs the directory bit, and the apps set their own file
+# modes (ReadMeABook's file_chmod is 664) on what they create.
+- name: Find shared media directories the media group cannot write into
+  ansible.builtin.command:
+    argv:
+      - find
+      - "{{ media.data_dir }}/media"
+      - -type
+      - d
+      - "!"
+      - -perm
+      - -g=w
+      - -print
+  register: media_unwritable_dirs
+  changed_when: false
+  check_mode: false
+  tags:
+    - media
+    - media_acquisition
+
+# setgid is reasserted along with the write bit: a directory created by a bulk
+# copy loses it, and without it the next app to write inside lands files in
+# the copying user's primary group instead of `media` -- which breaks the
+# hardlink contract between the torrent client and the *arrs.
+- name: Make those directories group-writable and owned by the media user
+  ansible.builtin.shell:
+    cmd: >-
+      find {{ media.data_dir | quote }}/media -type d ! -perm -g=w
+      -exec chown {{ media.user.name | quote }}:{{ media.user.name | quote }} {} +
+      -exec chmod 2775 {} +
+  when: media_unwritable_dirs.stdout_lines | default([]) | length > 0
+  changed_when: true
+  tags:
+    - media
+    - media_acquisition
+
 - name: Resolve the backing device for the media tree
   ansible.builtin.command:
     cmd: "findmnt --noheadings --output SOURCE --target {{ media.data_dir }}"
