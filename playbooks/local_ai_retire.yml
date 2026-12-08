@@ -1,0 +1,43 @@
+---
+# ==============================================================================
+# RETIRE THE LOCAL AI STACK - a one-time teardown, not part of a deploy.
+#
+# Removing `local_ai` from frey.modules.enabled stops it being deployed. It
+# does NOT stop it running: the role stops executing, so nothing tears down
+# what the previous deploy created and the containers keep their restart
+# policy forever. This is the other half of that change.
+#
+# WHY IT WAS RETIRED
+#
+# Measured 2026-12-08, frey-local-ai-model held 3.85 GiB resident plus all
+# 2 GiB of the host's zram swap, while having served zero requests in its
+# entire life. On a 16 GiB host whose containers already declare 34 GiB of
+# limits between them, that was the largest single block of memory spent on
+# nothing - and no swap headroom is what let one leaking container escalate
+# into a host-wide I/O stall that made video unplayable. See
+# docs/LOCAL_AI_RIGHTSIZING.md.
+#
+# Usage, from the repo root:
+#   ansible-playbook playbooks/local_ai_retire.yml
+#
+# Also delete the downloaded model weights (several GiB of disk, no RAM):
+#   ansible-playbook playbooks/local_ai_retire.yml \
+#     -e local_ai_retire_remove_models=yes
+#
+# Safe to re-run: every step is idempotent, and on a host where the stack is
+# already gone it reports no changes. Re-running it after the next monitoring
+# deploy is in fact useful - that is when the observation network finally has
+# nothing attached and can be removed.
+#
+# It includes the role rather than looping the module registry, so it keeps
+# working after `local_ai` has been de-registered.
+- name: Retire the Frey local AI stack
+  hosts: frey_gateways
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Tear down the local AI stack
+      ansible.builtin.include_role:
+        name: local_ai
+        tasks_from: retire.yml
