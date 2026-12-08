@@ -32,6 +32,10 @@
 - name: Search for requested media nothing has looked for yet
   ansible.builtin.import_tasks: backfill.yml
 
+# Last, and after everything it reads about: it only measures.
+- name: Export what an audiobook request is stuck behind
+  ansible.builtin.import_tasks: audiobook_pipeline.yml
+
 - name: Wire the media services together
   ansible.builtin.include_tasks:
     file: configure/main.yml

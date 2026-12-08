@@ -348,6 +348,144 @@ groups:
             containers disagree, which a full `--tags media_acquisition`
             deploy settles.
 
+  # ============================================================================
+  # THE AUDIOBOOK PIPELINE
+  #
+  # A request crosses five services between "I want this book" and a file on
+  # disk. On 2026-12-08 four of them had been stuck since 27 October, and the
+  # reason nobody knew is that each fault was individually invisible: every
+  # container healthy, every probe green, and the only evidence a per-request
+  # error message inside one app's web UI.
+  #
+  # All warnings, deliberately. None of this is the gateway and none of it is
+  # a reason to buzz a phone at night - but all of it is a reason the thing
+  # someone asked for will never arrive.
+  #
+  # Series come from frey-audiobook-pipeline (media_acquisition).
+  # ============================================================================
+  - name: frey_audiobook
+    rules:
+
+      - alert: FreyAudiobookCollectorStale
+        # First, because every alert below is an expression over series this
+        # collector publishes, and a collector that stopped publishing makes
+        # all of them silently stop firing rather than fire. An absent metric
+        # and a blank panel raise no error anywhere.
+        expr: >-
+          absent(frey_audiobook_collector_last_run_seconds)
+          or (time() - frey_audiobook_collector_last_run_seconds) > 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The audiobook pipeline collector has not reported for an hour'
+          description: >-
+            Every other frey_audiobook alert is an expression over series this
+            collector writes, so while it is stale they cannot fire at all.
+            Check `systemctl status frey-audiobook-pipeline.timer` and run
+            `frey-audiobook-pipeline status` to see what it cannot reach.
+
+      - alert: FreyIndexerBansEscalating
+        # The distinction that cost a day. An indexer in backoff is the
+        # standing condition of a public-tracker setup and alerting on it
+        # would cry wolf forever. A ban whose DEADLINE KEEPS MOVING is a
+        # different thing: Prowlarr stamps disabledTill at failure+24h and
+        # every failed retry resets the whole day, so an advancing deadline
+        # means something is retrying into a fault rather than waiting for it
+        # to clear. Measured 2026-12-08: 1337x moved three times in five
+        # minutes because the gate revalidated it through a dead solver, and
+        # the retrying was what kept the ban alive.
+        expr: increase(frey_indexer_ban_escalations_total[1h]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} indexer ban deadline(s) pushed further out in the last hour'
+          description: >-
+            Something is retrying indexers into a fault instead of waiting for
+            it to clear, and each failed retry costs another 24 hours of
+            backoff. Check the Cloudflare solver first -- `frey_solver_wedged`
+            and `frey-vpn-netns-guard status` -- then the uplink, which is the
+            other thing that makes every retry fail. Do NOT run a search to
+            test it; that is the thing making it worse.
+
+      - alert: FreyMediaDirsUnwritable
+        # A bulk library copy over SSH lands as root with the group write bit
+        # missing, and the app that then tries to organise into it gets EACCES
+        # and gives up on the request while every container stays healthy.
+        # A deploy repairs it; this is for the days in between.
+        expr: frey_media_dirs_unwritable > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} media directories are not writable by the media group'
+          description: >-
+            Imports into these will fail with EACCES and the request will be
+            abandoned after its retries, with nothing unhealthy anywhere.
+            A `--tags media_acquisition` deploy repairs them, or by hand:
+            `sudo find /opt/frey/data/media -type d ! -perm -g=w -exec chown
+            media:media {} + -exec chmod 2775 {} +`.
+
+      - alert: FreyAudiobookImportFailing
+        expr: frey_audiobook_import_unit_failed == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'frey-audiobook-import has been failing for 30 minutes'
+          description: >-
+            Completed audiobook downloads are not being linked into the
+            library. A transient proxy 404 is tolerated by design -- Traefik
+            drops qBittorrent's router whenever Gluetun's healthcheck wobbles
+            -- so a unit still failed after 30 minutes is something else.
+            `sudo journalctl -u frey-audiobook-import` has it.
+
+      - alert: FreyReadmeabookPoolExhausted
+        # ReadMeABook leaks database connections: they sit idle for hours
+        # still holding a finished statement, until the pool is full and every
+        # request fails with a Prisma timeout. The limit cannot be raised --
+        # the image overwrites any DATABASE_URL pointing at 127.0.0.1 and
+        # treats any other host as an external database it must not start --
+        # so the only fix available is a restart, and the only useful thing to
+        # do is see it coming.
+        expr: >-
+          frey_readmeabook_db_connections_idle
+          >= 0.8 * frey_readmeabook_db_pool_limit
+        for: 20m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'ReadMeABook has {{ go }} $value {{ og }} idle database connections, near its pool limit'
+          description: >-
+            Leaked connections are filling the Prisma pool. When it is full,
+            every request fails with "Timed out fetching a new connection from
+            the connection pool" after 30s. `docker restart readmeabook`
+            clears it; it refills over several hours. Upstream bug -- the pool
+            size is fixed at 20 by the image.
+
+      - alert: FreyAudiobookRequestsStuck
+        # The symptom the user actually reports: "I asked for a book and
+        # nothing happened." Monitored authors with nothing wanted is not a
+        # quiet library, it is a pipeline that cannot search -- Chaptarr joins
+        # its missing query against the author's monitored flag, so an
+        # unmonitored author contributes nothing however many of its books are
+        # monitored. All eight were in that state on 2026-12-08, and Chaptarr
+        # accepts a PUT setting the flag, answers 202 and discards it, so this
+        # has to be fixed in its web UI.
+        expr: frey_chaptarr_authors_unmonitored > 0 and frey_chaptarr_wanted_missing == 0
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} Chaptarr author(s) are unmonitored, so nothing will be searched for them'
+          description: >-
+            Chaptarr knows about these authors and will never search for any
+            of their books, because its missing query requires the author to
+            be monitored. Fix it in Chaptarr's web UI -- the API accepts the
+            change, returns 202 and discards it (v0.9.965). Long `for` on
+            purpose: this is a standing configuration fault, not an incident.
+
   - name: frey_backfill
     rules:
 

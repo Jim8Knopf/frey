@@ -1,0 +1,30 @@
+---
+# Disabling it must actually remove it: a timer left enabled keeps running the
+# old script forever, and a stale .prom file keeps serving its last reading as
+# though it were current.
+- name: Stop and disable the audiobook pipeline collector timer
+  ansible.builtin.systemd_service:
+    name: frey-audiobook-pipeline.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the audiobook pipeline collector files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/frey-audiobook-pipeline.timer
+    - /etc/systemd/system/frey-audiobook-pipeline.service
+    - /usr/local/bin/frey-audiobook-pipeline
+    - "{{ frey.base_dir }}/metrics/textfile/media_audiobook_pipeline.prom"
+  register: audiobook_pipeline_removed
+  tags: [media, media_acquisition]
+
+- name: Reload systemd after removing the audiobook pipeline collector
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: audiobook_pipeline_removed is changed
+  tags: [media, media_acquisition]

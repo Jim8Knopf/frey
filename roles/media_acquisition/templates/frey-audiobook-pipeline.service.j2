@@ -1,0 +1,20 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Export what an audiobook request is stuck behind
+Documentation=file:///usr/local/bin/frey-audiobook-pipeline
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frey-audiobook-pipeline collect
+# A collector that cannot reach something writes the series without a value
+# and reports frey_audiobook_collector_success 0. That is data, not a unit
+# failure, and a failed unit here would itself need alerting on.
+SuccessExitStatus=0
+# The slow part is `find` over the media tree and three container round trips
+# on a Pi that is usually also transcoding. A run that outlives this is wedged.
+TimeoutStartSec=240
+
+[Install]
+WantedBy=multi-user.target

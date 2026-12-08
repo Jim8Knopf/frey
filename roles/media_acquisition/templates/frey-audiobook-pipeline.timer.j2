@@ -1,0 +1,16 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Periodically export audiobook pipeline health
+Documentation=file:///usr/local/bin/frey-audiobook-pipeline
+
+[Timer]
+OnBootSec=8min
+# Slower than the gate and the namespace guard on purpose. Nothing here is
+# repaired by this unit, so the only cost of a late reading is a late alert,
+# and the `find` over the media tree is the most expensive thing it does.
+OnUnitActiveSec={{ media_acquisition.audiobook_pipeline.interval }}
+AccuracySec=1min
+Unit=frey-audiobook-pipeline.service
+
+[Install]
+WantedBy=timers.target

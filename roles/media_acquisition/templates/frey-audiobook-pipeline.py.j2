@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+# =============================================================================
+# frey-audiobook-pipeline - export what an audiobook request is stuck behind
+# Managed by Ansible role: media_acquisition. Do not edit on the Pi.
+# =============================================================================
+#
+# WHY THIS EXISTS
+#
+# On 2026-12-08 four audiobook requests had been sitting unfulfilled since
+# 27 October, and finding out why took a long manual session across five
+# different services. Every one of the faults had a crisp, machine-readable
+# signal, and not one of them was being read:
+#
+#   - Byparr's pid cgroup was at 462 of 512 with 138 refused forks, so the
+#     only Cloudflare-tagged indexer - and the biggest audiobook source here -
+#     failed every check. (Covered already by frey_solver_wedged.)
+#   - Prowlarr had 1337x and Internet Archive banned, and the ban time kept
+#     ADVANCING because things retried into a dead solver. A ban is normal; a
+#     ban whose deadline keeps moving is the fault, and nothing could see the
+#     difference.
+#   - 130 directories under the shared media tree were root-owned and not
+#     group-writable, so ReadMeABook's imports died with EACCES while every
+#     container stayed healthy.
+#   - frey-audiobook-import had failed on five consecutive runs.
+#   - ReadMeABook's Prisma pool was fully checked out by leaked connections.
+#   - All eight Chaptarr authors were unmonitored, so `wanted/missing` was 0
+#     and nothing would ever be searched for them.
+#
+# WHAT THIS DELIBERATELY DOES NOT DO
+#
+# It reports symptoms, not diagnoses. Three of the most expensive findings
+# that day needed judgement no collector reproduces: that Chaptarr's API
+# returns 202 and then silently discards the field you set, that two of the
+# four error messages on screen were six days stale, and that Byparr's 500s
+# were a resource ceiling rather than a flaky tracker. The point of this file
+# is to say "look here, and look now" sooner than a human would notice.
+#
+# RECENCY IS A FIRST-CLASS MEASURE HERE
+#
+# `frey_readmeabook_request_errors_recent` counts errors updated in the last
+# hour, separately from the total. That distinction is the whole reason this
+# file exists in the shape it does: on 2026-12-08 two of the four errors on
+# screen were six days old and one was two days old, and treating them as
+# live sent the investigation to the wrong service twice. The same mistake had
+# already been made once with Grafana. A total tells you what broke; only
+# recency tells you what is breaking.
+#
+# RUN IT BY HAND
+#
+#   frey-audiobook-pipeline collect   write the metrics (the timer's mode)
+#   frey-audiobook-pipeline status    print them, change nothing
+# =============================================================================
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+DATA_DIR = {{ media.data_dir | to_json }}
+METRIC_DIR = Path({{ (frey.base_dir ~ '/metrics/textfile') | to_json }})
+METRIC_FILE = METRIC_DIR / "media_audiobook_pipeline.prom"
+# Overridable only so roles/media_acquisition/tests/ can drive this without a
+# real /run. Nothing in the running system sets it.
+STATE_DIR = Path(os.environ.get("FREY_AUDIOBOOK_PIPELINE_STATE_DIR",
+                                "/run/frey-audiobook-pipeline"))
+# ReadMeABook's Prisma pool size. Not configurable, and that is the finding:
+# the image overwrites any DATABASE_URL pointing at 127.0.0.1 (discarding a
+# connection_limit parameter with it), and treats any other host as an
+# external database and never starts its own. So 20 is a constant of the
+# image, and the only honest thing to do is watch how close it is.
+READMEABOOK_POOL_LIMIT = 20
+RECENT_SECONDS = 3600
+IMPORT_UNIT = "frey-audiobook-import.service"
+
+
+def log(message):
+    subprocess.run(["logger", "-t", "frey-audiobook-pipeline", "--", message],
+                   check=False)
+    if sys.stdout.isatty():
+        print(message)
+
+
+# -----------------------------------------------------------------------------
+# Talking to things
+# -----------------------------------------------------------------------------
+
+def run(argv, timeout=60, stdin=None):
+    """Stdout of argv, or None. Never raises on a failing command."""
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True,
+                                input=stdin, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def container_running(name):
+    out = run(["docker", "inspect", "-f", "{% raw %}{{.State.Running}}{% endraw %}", name], timeout=20)
+    return bool(out) and out.strip() == "true"
+
+
+def arr_json(container, port, api, endpoint):
+    """GET an *arr endpoint from inside its own container.
+
+    The API key is read from the container's own config.xml, so it never
+    reaches a host command line or this file. The response is written to a
+    file and copied out rather than piped: a `docker exec` pipe truncates
+    around 4KB, intermittently, and an indexer list clears that easily -
+    which looks exactly like the app returning malformed JSON.
+    """
+    remote = "/tmp/frey-audiobook-pipeline.json"
+    script = (
+        'key=$(sed -n "s#.*<ApiKey>\\(.*\\)</ApiKey>.*#\\1#p" /config/config.xml); '
+        '[ -n "${key}" ] || exit 9; '
+        'curl -fsS --max-time 20 -H "X-Api-Key: ${key}" '
+        '-o "${REQ_OUT}" "http://127.0.0.1:${REQ_PORT}/api/${REQ_API}/${REQ_EP}"'
+    )
+    if run(["docker", "exec",
+            "-e", "REQ_PORT=%s" % port, "-e", "REQ_API=%s" % api,
+            "-e", "REQ_EP=%s" % endpoint, "-e", "REQ_OUT=%s" % remote,
+            container, "sh", "-c", script], timeout=45) is None:
+        return None
+    local = STATE_DIR / ("%s-%s.json" % (container, endpoint.replace("/", "_")))
+    if run(["docker", "cp", "%s:%s" % (container, remote), str(local)],
+           timeout=45) is None:
+        return None
+    try:
+        with local.open() as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            local.unlink()
+        except OSError:
+            pass
+
+
+def readmeabook_query(sql):
+    """Rows from ReadMeABook's bundled Postgres, as lists of strings.
+
+    The SQL goes in on STDIN and psql reads it with `-f -`. Passing it as
+    `-c '...'` cannot work through `docker exec` + `sh -c`: a single-quoted
+    SQL literal closes the shell string around it, and `$$` is the shell's
+    pid. That failure surfaces as the CALLER's error, never as a quoting
+    error, so it is worth never writing the other way.
+    """
+    out = run(["docker", "exec", "-i", "readmeabook", "sh", "-c",
+               'psql -U postgres -d readmeabook -At -F "|" -f - 2>/dev/null'],
+              timeout=60, stdin=sql)
+    if out is None:
+        return None
+    return [line.split("|") for line in out.splitlines() if line.strip()]
+
+
+# -----------------------------------------------------------------------------
+# The measurements
+# -----------------------------------------------------------------------------
+
+def unwritable_dirs():
+    """Directories in the shared media tree the media group cannot write.
+
+    This is what broke audiobook imports on 2026-12-08: a bulk library copy
+    over SSH lands as root with mode 2755, the group write bit is missing, and
+    the app that tries to organise into it gets EACCES while looking healthy.
+    A deploy repairs it (see tasks/storage.yml); this notices it in between.
+    """
+    out = run(["find", "%s/media" % DATA_DIR, "-type", "d",
+               "!", "-perm", "-g=w", "-print"], timeout=120)
+    if out is None:
+        return None
+    return len([line for line in out.splitlines() if line.strip()])
+
+
+def import_unit_failed():
+    # `is-failed` exits non-zero when the unit is NOT failed, so the exit
+    # status is useless here and the word it prints is what counts.
+    try:
+        result = subprocess.run(["systemctl", "is-failed", IMPORT_UNIT],
+                                capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return 1 if result.stdout.strip() == "failed" else 0
+
+
+def parse_disabled_till(value):
+    """Epoch seconds from an *arr `disabledTill`, or None.
+
+    Servarr emits fractional seconds and a trailing Z; fromisoformat only
+    learned to accept that in 3.11, and this has to keep working if the base
+    image moves backwards.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    text = re.sub(r"\.\d+", "", value.strip()).replace("Z", "+0000")
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return int(time.mktime(time.strptime(text, fmt)))
+        except ValueError:
+            continue
+    return None
+
+
+def ban_escalations(statuses, previous):
+    """(current ban deadlines, how many moved FORWARD since last run).
+
+    The distinction this draws is the one that mattered. An indexer in
+    backoff is the standing condition of a public-tracker setup and alerting
+    on it would cry wolf forever. What is pathological is a deadline that
+    keeps moving: Prowlarr stamps disabledTill at failure+24h and every failed
+    retry resets the whole day, so a ban that advances means something is
+    retrying into a fault rather than waiting for it to clear. Measured
+    2026-12-08: 1337x moved to failure+24h three times in five minutes.
+    """
+    current = {}
+    for entry in statuses:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("indexerId", ""))
+        deadline = parse_disabled_till(entry.get("disabledTill"))
+        if name and deadline is not None:
+            current[name] = deadline
+    escalated = 0
+    for name, deadline in current.items():
+        before = previous.get(name)
+        if before is not None and deadline > before:
+            escalated += 1
+    return current, escalated
+
+
+def read_state():
+    path = STATE_DIR / "ban-deadlines.json"
+    try:
+        with path.open() as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}, 0
+    if not isinstance(data, dict):
+        return {}, 0
+    deadlines = data.get("deadlines")
+    total = data.get("escalations_total")
+    return (deadlines if isinstance(deadlines, dict) else {},
+            total if isinstance(total, int) else 0)
+
+
+def write_state(deadlines, escalations_total):
+    path = STATE_DIR / "ban-deadlines.json"
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with path.open("w") as handle:
+            json.dump({"deadlines": deadlines,
+                       "escalations_total": escalations_total}, handle)
+    except OSError:
+        pass
+
+
+def chaptarr_facts():
+    """Authors not monitored, and how many books are actually wanted.
+
+    Both halves are needed to read either. All eight authors unmonitored with
+    `wanted/missing` at 0 is not a quiet library, it is a request pipeline
+    that cannot search: Chaptarr joins the missing query against the author's
+    monitored flag, so an unmonitored author contributes nothing no matter how
+    many of its books are monitored. Chaptarr 0.9.965 also accepts a PUT
+    setting that flag, answers 202, and discards it - so this can report the
+    state but nothing can repair it from here.
+    """
+    facts = {}
+    authors = arr_json("chaptarr", 8789, "v1", "author")
+    if isinstance(authors, list):
+        facts["authors_total"] = len(authors)
+        facts["authors_unmonitored"] = len(
+            [a for a in authors if isinstance(a, dict) and not a.get("monitored")])
+    wanted = arr_json("chaptarr", 8789, "v1",
+                      "wanted/missing?pageSize=1&monitored=true")
+    if isinstance(wanted, dict) and isinstance(wanted.get("totalRecords"), int):
+        facts["wanted_missing"] = wanted["totalRecords"]
+    return facts
+
+
+READMEABOOK_SQL = """
+SELECT 'conns', count(*)::text FROM pg_stat_activity
+UNION ALL
+SELECT 'conns_idle', count(*)::text FROM pg_stat_activity WHERE state = 'idle'
+UNION ALL
+SELECT 'errors_recent', count(*)::text FROM requests
+ WHERE coalesce(error_message, '') <> '' AND deleted_at IS NULL
+   AND updated_at > now() - interval '%d seconds'
+UNION ALL
+SELECT 'status:' || status, count(*)::text FROM requests
+ WHERE deleted_at IS NULL GROUP BY status;
+""" % RECENT_SECONDS
+
+
+def readmeabook_facts():
+    rows = readmeabook_query(READMEABOOK_SQL)
+    if rows is None:
+        return None
+    facts = {"statuses": {}}
+    for row in rows:
+        if len(row) != 2:
+            continue
+        key, value = row[0].strip(), row[1].strip()
+        if not value.isdigit():
+            continue
+        if key.startswith("status:"):
+            facts["statuses"][key[len("status:"):]] = int(value)
+        else:
+            facts[key] = int(value)
+    return facts
+
+
+# -----------------------------------------------------------------------------
+# Rendering
+#
+# Every series is emitted even when its source could not be reached, with the
+# value left out rather than guessed - an absent metric and a blank panel
+# raise no error anywhere, which is how a broken collector hides. The
+# collector's own success is therefore a series too.
+# -----------------------------------------------------------------------------
+
+def render(metrics):
+    lines = []
+
+    def emit(name, help_text, kind, value, labels=""):
+        lines.append("# HELP %s %s" % (name, help_text))
+        lines.append("# TYPE %s %s" % (name, kind))
+        if value is not None:
+            lines.append("%s%s %s" % (name, labels, value))
+
+    emit("frey_audiobook_collector_success",
+         "The audiobook pipeline collector completed its last run.",
+         "gauge", metrics["success"])
+    emit("frey_audiobook_collector_last_run_seconds",
+         "Unix time of the last audiobook pipeline collection.",
+         "gauge", metrics["timestamp"])
+    emit("frey_media_dirs_unwritable",
+         "Directories in the shared media tree the media group cannot write into.",
+         "gauge", metrics.get("unwritable_dirs"))
+    emit("frey_audiobook_import_unit_failed",
+         "frey-audiobook-import.service is in a failed state.",
+         "gauge", metrics.get("import_unit_failed"))
+    emit("frey_indexer_banned_count",
+         "Indexers Prowlarr currently has in backoff.",
+         "gauge", metrics.get("indexers_banned"))
+    emit("frey_indexer_ban_escalations_total",
+         "Times a still-banned indexer's deadline moved further out, meaning "
+         "something retried into a fault rather than waiting for it to clear.",
+         "counter", metrics.get("ban_escalations_total"))
+    emit("frey_chaptarr_authors_total",
+         "Authors known to Chaptarr.", "gauge", metrics.get("authors_total"))
+    emit("frey_chaptarr_authors_unmonitored",
+         "Chaptarr authors that are not monitored, and so can never be searched.",
+         "gauge", metrics.get("authors_unmonitored"))
+    emit("frey_chaptarr_wanted_missing",
+         "Books Chaptarr reports as monitored and missing.",
+         "gauge", metrics.get("wanted_missing"))
+    emit("frey_readmeabook_db_pool_limit",
+         "ReadMeABook's Prisma connection pool size, fixed by its image.",
+         "gauge", metrics.get("pool_limit"))
+    emit("frey_readmeabook_db_connections",
+         "Connections open to ReadMeABook's database.",
+         "gauge", metrics.get("conns"))
+    emit("frey_readmeabook_db_connections_idle",
+         "Connections open to ReadMeABook's database and idle. Leaked "
+         "connections accumulate here until the pool is exhausted.",
+         "gauge", metrics.get("conns_idle"))
+    emit("frey_readmeabook_request_errors_recent",
+         "ReadMeABook requests whose error was updated in the last hour. "
+         "Deliberately separate from the total: most errors on screen are old.",
+         "gauge", metrics.get("errors_recent"))
+
+    statuses = metrics.get("statuses") or {}
+    lines.append("# HELP frey_readmeabook_requests ReadMeABook requests by status.")
+    lines.append("# TYPE frey_readmeabook_requests gauge")
+    for status in sorted(statuses):
+        # Status values come from the app's own enum, but a label value is
+        # quoted output either way.
+        safe = re.sub(r'[^a-zA-Z0-9_-]', '_', status)
+        lines.append('frey_readmeabook_requests{status="%s"} %d'
+                     % (safe, statuses[status]))
+
+    return "\n".join(lines) + "\n"
+
+
+def collect():
+    metrics = {"timestamp": int(time.time()), "success": 1}
+
+    metrics["unwritable_dirs"] = unwritable_dirs()
+    metrics["import_unit_failed"] = import_unit_failed()
+
+    if container_running("prowlarr"):
+        statuses = arr_json("prowlarr", 9696, "v1", "indexerstatus")
+        if isinstance(statuses, list):
+            previous, total = read_state()
+            current, escalated = ban_escalations(statuses, previous)
+            total += escalated
+            metrics["indexers_banned"] = len(current)
+            metrics["ban_escalations_total"] = total
+            write_state(current, total)
+            if escalated:
+                log("%d indexer ban(s) moved further out since the last run - "
+                    "something is retrying into a fault" % escalated)
+        else:
+            metrics["success"] = 0
+
+    if container_running("chaptarr"):
+        metrics.update(chaptarr_facts())
+
+    if container_running("readmeabook"):
+        facts = readmeabook_facts()
+        if facts is None:
+            metrics["success"] = 0
+        else:
+            metrics.update(facts)
+            metrics["pool_limit"] = READMEABOOK_POOL_LIMIT
+
+    return metrics
+
+
+def write_metrics(text):
+    # Written only when the textfile directory exists, so this keeps working
+    # with monitoring switched off and never creates monitoring's directories
+    # for it.
+    if not METRIC_DIR.is_dir():
+        return
+    tmp = METRIC_FILE.with_suffix(".prom.tmp")
+    try:
+        tmp.write_text(text)
+        tmp.replace(METRIC_FILE)
+    except OSError as exc:
+        log("could not write %s: %s" % (METRIC_FILE, exc))
+
+
+def main():
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    mode = sys.argv[1] if len(sys.argv) > 1 else "collect"
+    if mode not in ("collect", "status"):
+        print("usage: %s {collect|status}" % Path(sys.argv[0]).name,
+              file=sys.stderr)
+        return 2
+    text = render(collect())
+    if mode == "status":
+        sys.stdout.write(text)
+    else:
+        write_metrics(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

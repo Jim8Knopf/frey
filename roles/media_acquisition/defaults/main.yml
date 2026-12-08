@@ -188,6 +188,25 @@ media_acquisition:
     solver_pids_pct: 80
 
   # ---------------------------------------------------------------------------
+  # AUDIOBOOK PIPELINE METRICS
+  #
+  # A request crosses five services between "I want this book" and a file on
+  # disk - AudioBookRequest or ReadMeABook, Prowlarr, the Cloudflare solver,
+  # qBittorrent, then Chaptarr or the import helper - and on 2026-12-08 four
+  # requests had been stuck since 27 October because faults in three of them
+  # were each individually invisible. Every one had a crisp signal nobody was
+  # reading. This exports them; see the collector's header for the list.
+  #
+  # Purely a collector: it repairs nothing and is safe to switch off.
+  audiobook_pipeline:
+    enabled: true
+    # Every ten minutes. Deliberately slower than the gate and the namespace
+    # guard, because nothing here is self-healing - a late reading only costs
+    # a late alert - and the `find` across the media tree is the most
+    # expensive thing it does.
+    interval: 10min
+
+  # ---------------------------------------------------------------------------
   # BACKFILL
   #
   # Nothing in any *arr ever searches the back catalogue: RSS Sync only shows
