@@ -705,6 +705,111 @@ The same shape as the rest of this file: **a setting correct on disk is not
 the setting the kernel is running**, and here, a container correct in
 `docker inspect` is not a container on the network you think it is.
 
+### Gluetun pins ONE gateway, so failing over is this role's job
+
+**Nothing downloading with `gluetun` reporting `unhealthy` and every gateway
+answering is an endpoint that accepts the tunnel and routes nothing.** It is
+the third distinct "nothing is downloading" fault in this file, and it looks
+like neither of the others: the clients are in the right namespace, the
+resolver is fine, the uplink is fine, and the profile is full of healthy
+gateways.
+
+Measured on the Pi, 2026-12-10 — thirteen hours, nothing downloaded:
+
+| what was observed | what it seemed to mean |
+| --- | --- |
+| `gluetun` `Up 10 hours (unhealthy)`, `FailingStreak` 611 | the tunnel is flapping |
+| `Peer Connection Initiated`, `Initialization Sequence Completed` | the tunnel is *up* |
+| `tun0` holding `10.41.0.2/21`, `10.41.0.1` answering ICMP at 285 ms | traffic is flowing |
+| `1.1.1.1:443` and `8.8.8.8:443` both timing out | nothing is flowing |
+| all 8 gateways accepting TCP/80 from the host | Riseup is healthy |
+| `frey-riseup-renew status` → `unchanged` | the profile is correct |
+| host `generate_204` → 204, `https://1.1.1.1` → 301 | the van has internet |
+
+Every one of those readings was true. The gateway completed TLS, pushed a
+config, brought the interface up and then forwarded nothing onwards. Gluetun
+restarted the VPN **3,499 times** against it, roughly seven times a minute,
+and the killswitch held egress shut throughout — which is why a ping inside
+the container gives one reply and then `sendto: Operation not permitted`.
+
+**The amplifier is that Gluetun does not use the profile's gateway list.** It
+parses `riseup.conf`, takes the FIRST `remote` as its single endpoint and
+renders `/etc/openvpn/target.ovpn` with that one line:
+
+```bash
+# 24 remotes asked for: eight gateways on three ports
+sudo grep -c '^remote ' /opt/frey/appdata/gluetun/riseup.conf          # 24
+# one remote actually dialled
+docker exec gluetun grep '^remote ' /etc/openvpn/target.ovpn          # 1
+```
+
+So the three-port, eight-gateway profile is **not** a fallback chain, and the
+comment that said OpenVPN would ride out a dead gateway unaided was wrong.
+OpenVPN never sees remotes 2–24; Gluetun's firewall is built around the one
+endpoint it extracted, so even if it did they would be killswitched. Every
+connection attempt in the log goes to the same `address:port` forever.
+
+**Which makes failing over this role's job, and it now does it.** When the
+tunnel has failed its healthcheck `UNHEALTHY_STREAK` times in a row *and the
+van has internet*, `frey-riseup-renew` records the endpoint in use as failed,
+rewrites the profile with a different `(gateway, port)` first, and rebuilds
+the tunnel. The failure memory in `/run/frey-riseup-endpoints.json` is what
+makes it converge rather than loop: `rank()` orders by latency, and the
+broken gateway was the nearest, so without memory every rewrite re-elects it.
+That is exactly what the 13:14 rewrite did on 2026-12-10 — it "fixed" the
+profile by pointing it back at the endpoint that had been failing since 10:38.
+
+Four properties worth keeping:
+
+- **The healthcheck is the only honest judge.** Reachability cannot see this
+  fault at all, and this file already knew why — a transparent proxy answers
+  a TCP handshake it will never carry traffic for. A dead *exit* is the same
+  shape one layer further out. So `reachable()` no longer gets to say the
+  profile is fine while the tunnel says otherwise.
+- **Rotation is paced by `ROTATE_COOLDOWN` (4 min), not `RESTART_COOLDOWN`
+  (10 min).** A rebuild normally costs every client a restart, which is why
+  that cooldown exists — but while the tunnel is down the clients have no
+  route out whatever happens, so rotating is close to free. Eight gateways on
+  three ports take about ninety minutes to walk; the first alternative is
+  tried within minutes.
+- **A penalty expires after six hours.** `89.187.173.174` carried this van's
+  traffic at 12:19 and was unusable by 13:14 the same day. Gateways come back.
+- **Off-grid never rotates.** With no uplink every endpoint fails alike and
+  none of them is at fault; penalising the whole menu would leave the van
+  ordered by nothing.
+
+The timer runs every **two minutes** rather than hourly, because rotation
+works by trying an endpoint and judging it a few minutes later — the interval
+is the step size of the search, and hourly meant a day to walk the list. That
+is affordable only because a healthy tunnel settles liveness by itself: the
+run is one `docker inspect` and one certificate check, and it probes no
+gateway at all unless something is already wrong.
+
+Diagnosis, without a search and without touching the stack:
+
+```bash
+# The decisive question, and the one `status` used to dodge
+sudo frey-riseup-renew status
+#   tunnel:         unhealthy (failing streak 611)
+#   endpoint:       51.158.144.32:80
+#   verdict:        cannot carry traffic
+#   failed recently: ...
+
+# Does anything cross the tunnel, as opposed to reach the gateway?
+docker exec gluetun sh -c 'ping -c2 -W3 10.41.0.1; ping -c2 -W3 1.1.1.1'
+#   the first answering and the second not IS this fault
+
+# What Gluetun is really dialling, versus what we asked for
+docker exec gluetun grep '^remote ' /etc/openvpn/target.ovpn
+```
+
+`FreyVpnTunnelCannotConnect` fires critical after 45 minutes of this — about
+ten endpoints tried and rejected, which means no endpoint this van can reach
+works, not that a gateway died. `FreyVpnEndpointsExhausted` warns when all 24
+have failed inside six hours, which points at the venue rather than at Riseup.
+Note that the metric is only 1 when the van has internet, so a Pi parked
+off-grid never raises either.
+
 ### Making sure what was requested actually arrives
 
 **No *arr ever searches its own back catalogue.** The only recurring

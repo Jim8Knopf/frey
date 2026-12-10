@@ -330,6 +330,57 @@ groups:
             --no-deps --force-recreate <names>`.
             roles/media_acquisition/README.md has the full diagnosis.
 
+      - alert: FreyVpnTunnelCannotConnect
+        # The tunnel cannot carry traffic and rotating it onto another Riseup
+        # endpoint has not fixed it. The metric is only 1 when this van has
+        # internet, so a Pi parked off-grid never raises it -- an unhealthy
+        # tunnel with no uplink is correct and self-healing.
+        #
+        # This is the alert that was missing on 2026-12-10: vpn06-ams accepted
+        # the tunnel, completed TLS, pushed a config and routed nothing, so
+        # Gluetun restarted the VPN 3,499 times over thirteen hours while
+        # every gateway stayed reachable, FreyContainerUnhealthy sat at
+        # warning, and nothing said the downloads were dead.
+        expr: frey_vpn_tunnel_failing == 1
+        # frey-riseup-renew rotates every ROTATE_COOLDOWN (4m) and walks eight
+        # gateways on three ports. Forty-five minutes is therefore about ten
+        # endpoints tried and rejected: not "a gateway died", which is normal
+        # and repaired unattended, but "no endpoint this van can reach works",
+        # which is either a venue that blocks every transport or rotation
+        # itself being broken. Both need a human.
+        for: 45m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ go }} VPN tunnel cannot connect through any Riseup endpoint {{ og }}'
+          description: >-
+            Gluetun has failed its healthcheck continuously while the uplink
+            works, and endpoint rotation has not recovered it. Nothing is
+            downloading. `frey-riseup-renew status` names the endpoint in use;
+            `frey_vpn_endpoint_rotations_total` says whether rotation is even
+            running. Note that every gateway answering a TCP handshake proves
+            nothing -- an endpoint can complete TLS and route no traffic.
+            roles/media_acquisition/README.md has the diagnosis.
+
+      - alert: FreyVpnEndpointsExhausted
+        # Every endpoint in the menu has failed inside ENDPOINT_PENALTY. The
+        # rotation still works -- it ignores the memory once everything is in
+        # it rather than giving up -- but it has nothing left to prefer, which
+        # means the fault is almost certainly local to this venue rather than
+        # to Riseup.
+        expr: frey_vpn_endpoints_penalised >= {{ 8 * 3 }}
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} every Riseup endpoint has failed recently {{ og }}'
+          description: >-
+            All eight gateways have failed on all three ports within the last
+            six hours. That pattern is a venue blocking outbound VPN rather
+            than Riseup being down -- check whether the uplink is behind a
+            captive portal or a transparent proxy before changing anything in
+            the stack.
+
       - alert: FreyVpnNetnsGuardFailing
         # The guard ran and could not fix it -- a compose failure, or the
         # clients coming back into a namespace that is wrong again. Separate

@@ -256,8 +256,31 @@ the inodes), `frey-riseup-renew` on every run (≤1 h, reports `rejoined`), and
 the critical `FreyVpnClientsStranded` alert after 10 minutes, which means the
 *guard* is broken rather than that Gluetun restarted. The guard shares the
 Riseup helper's lock, because two concurrent `compose up --force-recreate`
-runs on one service is the only way it could do harm. See
-`roles/media_acquisition/README.md`.
+runs on one service is the only way it could do harm. The helper's timer now
+runs every **2 min**, not hourly. See `roles/media_acquisition/README.md`.
+
+**Nothing downloading with Gluetun `unhealthy` while every gateway answers is
+a dead *exit*, not a dead gateway.** A Riseup endpoint can complete TLS, push
+a config, bring `tun0` up and answer ICMP on its own tunnel address while
+forwarding nothing onwards. On 2026-12-10 that cost thirteen hours and 3,499
+VPN restarts against one endpoint, with `generate_204` answering 204 on the
+host throughout. **Gluetun does not fail over**: it parses `riseup.conf`,
+takes the FIRST `remote` as its only endpoint and renders
+`/etc/openvpn/target.ovpn` with that one line, so a 24-remote profile dials
+one `address:port` forever and the other 23 are a menu, not a fallback chain
+(`docker exec gluetun grep '^remote ' /etc/openvpn/target.ovpn` is the proof).
+Failing over is therefore `frey-riseup-renew`'s job, and it now rotates to
+another `(gateway, port)` whenever the healthcheck fails `UNHEALTHY_STREAK`
+times **and** the van has internet — never off-grid, where every endpoint
+fails alike. It remembers failures for 6 h in `/run/frey-riseup-endpoints.json`,
+because `rank()` orders by latency and the broken gateway was the nearest, so
+without that memory every rewrite re-elects it — which is exactly what the
+13:14 rewrite did that day. **Reachability cannot see this fault**: all eight
+gateways accepted TCP/80 the whole time, which is the same "a reachable port
+is not a usable transport" trap as the port-80 proxy, one layer further out.
+`frey-riseup-renew status` now answers it directly (it used to run a full pass
+and print `unchanged`, which was true of the profile and silent about the
+tunnel), and `FreyVpnTunnelCannotConnect` fires critical after 45 min.
 
 **Nothing in any *arr searches its own back catalogue**, so a missing-episode
 backlog never shrinks on its own: RSS Sync only shows what indexers publish
