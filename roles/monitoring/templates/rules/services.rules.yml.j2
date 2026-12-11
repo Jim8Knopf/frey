@@ -352,7 +352,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: '{{ go }} VPN tunnel cannot connect through any Riseup endpoint {{ og }}'
+          summary: 'VPN tunnel cannot connect through any Riseup endpoint'
           description: >-
             Gluetun has failed its healthcheck continuously while the uplink
             works, and endpoint rotation has not recovered it. Nothing is
@@ -373,7 +373,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: '{{ go }} every Riseup endpoint has failed recently {{ og }}'
+          summary: '{{ go }} $value {{ og }} Riseup endpoints have failed recently'
           description: >-
             All eight gateways have failed on all three ports within the last
             six hours. That pattern is a venue blocking outbound VPN rather
