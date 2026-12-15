@@ -52,6 +52,27 @@ fields do not always establish a writer's literary language, so check and add
 an override if a preference is wrong. The patches verify upstream bundle
 checksums and fail the image build if they change; review them before updating
 the pin.
+**A release is now refused unless its volume number is the one that was
+requested.** Upstream builds the set of volume numbers named in a release title
+and the volume the request asks for, then rejects a release naming *several*
+volumes and one naming *none* when the request has no volume either -- but a
+release naming exactly one volume was accepted without that number ever being
+compared to the request. Measured on the Pi 2026-12-12: "The Order of
+Architects Book 10" satisfied the requests for Books 2, 5 and 11, so each of
+those folders held Book 10's audio as a separate 641 MB copy rather than a
+hardlink, and all three were marked available -- which is worse than a missing
+book, because an available one is never fetched again and plays the wrong
+title. Two editions of "The Hunter's Code" took Books 5 and 7 the same way, and
+"All Jobs and Classes Book III" took Book I.
+
+The guard is deliberately narrow: it refuses only a positive conflict, where
+the release names one volume and the request names a different one. The
+requested volume being unknown is a legitimate match for a standalone book --
+it also happens when the release's words are fully accounted for by the
+requested title -- so that case is left to upstream rather than guessed at.
+Box sets still fail upstream's existing check, which is why a pack lands in one
+book's folder rather than being split; if that matters, import it by hand.
+
 For indexer searches, accent-free and English article-free titles are tried
 after the original when it finds no usable result. Audiobook category restrictions and
 matching thresholds remain in place to avoid treating ebooks as audiobooks.
