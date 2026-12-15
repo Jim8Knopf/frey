@@ -47,10 +47,22 @@ REMOTE_PORTS = (80, 1194, 53)
 # The port probed when ranking gateways by latency, and the one whose
 # reachability stands in for "this gateway is still there".
 REMOTE_PORT = REMOTE_PORTS[0]
-# How many gateways to write into the profile. OpenVPN walks the list in order,
-# so this is the number of independent failures the tunnel rides out with no
-# help from this script -- which matters because the script only runs daily and
-# a gateway can die at any hour, parked anywhere.
+# How many gateways to write into the profile.
+#
+# This is NOT the number of failures the tunnel rides out on its own, which is
+# what this comment used to claim and what the three-port change was built on.
+# Gluetun does not serve the profile to OpenVPN: it parses it, takes the FIRST
+# remote as its single endpoint and writes /etc/openvpn/target.ovpn with that
+# one `remote` line. Verified on the Pi 2026-12-10 -- a profile carrying 24
+# remotes (eight gateways on three ports) produced a target.ovpn holding
+# exactly `remote 51.158.144.32 80`, and all 407 connection attempts in the
+# log went to that one endpoint. Its firewall is built around the same single
+# endpoint, so even a profile OpenVPN could walk would be killswitched on the
+# second remote.
+#
+# So in-profile failover does not exist, and the list below is a menu for
+# rotate() rather than a fallback chain. Failing over is this script's job:
+# every alternate endpoint costs a profile rewrite and a tunnel rebuild.
 REMOTES_MAX = 8
 # Seconds to wait for a gateway's TCP handshake, both when probing here and in
 # the profile. OpenVPN's default is 120s per remote; measured 2026-11-17, five
@@ -85,6 +97,47 @@ LOCK = '/run/frey-riseup-renew.lock'
 # skip, so a genuinely needed reconnect happens on the next run instead.
 RESTART_COOLDOWN = 10 * 60
 STAMP = '/run/frey-riseup-renew.last-restart'
+# Failed healthchecks in a row before the endpoint is treated as unusable.
+#
+# The healthcheck is the only honest judge of an endpoint: a gateway can accept
+# the tunnel, complete TLS, push a config and answer ICMP on its own tunnel
+# address while routing nothing onwards. Measured 2026-12-10, vpn06-ams did
+# exactly that for thirteen hours -- `Initialization Sequence Completed`,
+# tun0 holding 10.41.0.2/21, 10.41.0.1 answering at 285ms, and both 1.1.1.1:443
+# and 8.8.8.8:443 timing out -- so Gluetun restarted the VPN 3,499 times and
+# every reachability probe in this file reported all eight gateways healthy
+# throughout. A reachable port is not a usable transport; a passing
+# healthcheck is.
+#
+# Docker runs the check about once a minute here, so five is roughly five
+# minutes of a tunnel that cannot carry traffic. Low enough to fix an outage
+# before anyone notices, high enough that a gateway's own brief wobble, or the
+# 120s Gluetun is given to bring a fresh tunnel up, never triggers a rotation.
+UNHEALTHY_STREAK = 5
+# How long a failed endpoint stays at the back of the queue. Long enough that
+# rotation walks every alternative before returning to a known-bad one, short
+# enough that a gateway fixed this morning is tried again this evening. A
+# gateway is not permanently dead -- 89.187.173.174 carried this van's traffic
+# at 12:19 and was unusable by 13:14 the same day.
+ENDPOINT_PENALTY = 6 * 3600
+# Minimum seconds between two rotations.
+#
+# Deliberately shorter than RESTART_COOLDOWN, because the thing that cooldown
+# protects is already gone: a rebuild costs every client a restart, but these
+# clients have no route out whatever happens, so rotating is close to free
+# while the tunnel is down. Walking eight gateways on three ports takes about
+# an hour and a half at this interval, and the first alternative is tried
+# within minutes.
+ROTATE_COOLDOWN = 4 * 60
+ROTATE_STAMP = '/run/frey-riseup-renew.last-rotate'
+# Which endpoints have failed and when, plus the rotation counter. In /run with
+# the other state: a reboot is a fresh start, and after one the fastest gateway
+# deserves another try.
+ENDPOINT_STATE = '/run/frey-riseup-endpoints.json'
+# Written only when monitoring's textfile directory exists, so this keeps
+# working with monitoring switched off.
+METRIC_DIR = '{{ frey.base_dir }}/metrics/textfile'
+METRIC_FILE = METRIC_DIR + '/media_vpn_endpoint.prom'
 
 
 def fetch(url):
@@ -251,20 +304,18 @@ def rank(addresses):
     return [address for _, address in alive] or addresses
 
 
-def build(remotes, ca, certificate, key):
+def build(endpoints, ca, certificate, key):
     lines = ['client', 'dev tun', 'proto tcp-client']
-    # Gateway-major: all of the nearest gateway's ports before the next
-    # gateway's. OpenVPN walks this list in order, and a venue that mangles a
-    # port mangles it for every gateway alike -- so grouping by port would make
-    # the tunnel retry the broken transport sixteen times (eight of them a 60s
-    # TLS timeout apiece) before trying a working one. Grouping by gateway
-    # reaches an alternate transport after a single failure.
+    # endpoints is already ordered by endpoint_plan(): gateway-major latency
+    # order, with recently failed endpoints sunk to the back.
     #
-    # Every Riseup gateway advertises all three ports, and candidates() admits
-    # only gateways offering at least one, so an unserved port costs at most
-    # one refused connect bounded by connect-timeout.
-    lines += ['remote ' + address + ' ' + str(port)
-              for address in remotes for port in REMOTE_PORTS]
+    # Only the first line has any effect on the running tunnel -- Gluetun
+    # discards the rest when it renders target.ovpn (see REMOTES_MAX). The
+    # remainder is written anyway for two reasons: it is the menu rotate()
+    # walks on the next failure, and it is what makes the choice auditable on
+    # the host, where the profile and `docker exec gluetun cat
+    # /etc/openvpn/target.ovpn` can be compared.
+    lines += ['remote ' + address + ' ' + str(port) for address, port in endpoints]
     lines += ['connect-timeout ' + str(CONNECT_TIMEOUT), 'nobind', 'persist-key', 'persist-tun',
               'cipher AES-256-GCM', 'data-ciphers AES-256-GCM', 'auth SHA512', 'remote-cert-tls server',
               # Each gateway presents its own CN (vpn23-mia, vpn10-mtl, ...), so
@@ -312,6 +363,238 @@ def tunnel_is_current():
         return datetime.datetime.fromisoformat(started).timestamp() >= os.path.getmtime(PROFILE)
     except (subprocess.SubprocessError, OSError, ValueError):
         return False
+
+
+def health():
+    """Gluetun's health status and how many checks in a row have failed.
+
+    ('unhealthy', 611) is the shape of the 2026-12-10 outage. A missing or
+    stopped container reads as (None, 0) rather than raising: a tunnel that is
+    not there cannot be rotated, and the deploy creates it moments later.
+    """
+    try:
+        raw = subprocess.check_output(
+            ['docker', 'inspect', '-f',
+             '{{ '{{' }}.State.Health.Status{{ '}}' }} {{ '{{' }}.State.Health.FailingStreak{{ '}}' }}', 'gluetun'],
+            stderr=subprocess.DEVNULL, text=True).strip().split()
+    except (subprocess.SubprocessError, OSError):
+        return None, 0
+    if not raw:
+        return None, 0
+    try:
+        return raw[0], int(raw[1])
+    except (IndexError, ValueError):
+        return raw[0], 0
+
+
+def tunnel_is_healthy():
+    return health()[0] == 'healthy'
+
+
+def tunnel_is_failing():
+    """True when the tunnel has been unable to carry traffic for a while.
+
+    Note what this is NOT: `unhealthy` on its own. Gluetun reports that for
+    the two minutes it is allowed to bring a tunnel up, and on any single
+    dropped probe. Only a streak means the endpoint cannot carry traffic.
+    """
+    status, streak = health()
+    return status == 'unhealthy' and streak >= UNHEALTHY_STREAK
+
+
+def endpoint_key(endpoint):
+    return '%s:%d' % endpoint
+
+
+def endpoint_state():
+    try:
+        with open(ENDPOINT_STATE, encoding='utf-8') as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return {'failed': {}, 'rotations': 0}
+    if not isinstance(state, dict):
+        return {'failed': {}, 'rotations': 0}
+    failed = state.get('failed')
+    return {'failed': failed if isinstance(failed, dict) else {},
+            'rotations': state.get('rotations') if isinstance(state.get('rotations'), int) else 0}
+
+
+def save_endpoint_state(state):
+    try:
+        tmp = ENDPOINT_STATE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            json.dump(state, handle)
+        os.replace(tmp, ENDPOINT_STATE)
+    except OSError:
+        pass
+
+
+def active_endpoint():
+    """The one (address, port) Gluetun is actually dialling.
+
+    Read from Gluetun's own rendered config rather than from the profile,
+    because the profile is what we asked for and target.ovpn is what is
+    happening -- they differ by exactly the 23 remotes Gluetun discarded. The
+    profile's first remote is the fallback answer, which is what Gluetun would
+    have picked anyway.
+    """
+    try:
+        rendered = subprocess.check_output(
+            ['docker', 'exec', 'gluetun', 'cat', '/etc/openvpn/target.ovpn'],
+            stderr=subprocess.DEVNULL, text=True, timeout=20)
+    except (subprocess.SubprocessError, OSError):
+        rendered = ''
+    for text in (rendered, _profile_or_empty()):
+        found = re.search(r'^remote\s+(\S+)\s+(\d+)', text, re.M)
+        if found:
+            return found.group(1), int(found.group(2))
+    return None
+
+
+def _profile_or_empty():
+    try:
+        return profile_text()
+    except OSError:
+        return ''
+
+
+def penalise(endpoint):
+    """Remember that this endpoint could not carry traffic."""
+    state = endpoint_state()
+    state['failed'][endpoint_key(endpoint)] = time.time()
+    state['rotations'] = state.get('rotations', 0) + 1
+    save_endpoint_state(state)
+
+
+def endpoint_plan(remotes, now=None):
+    """Every (gateway, port) pair the profile will offer, best first.
+
+    Order still starts from rank()'s latency order, gateway-major, because the
+    first entry is the only one Gluetun will use and latency is the largest
+    lever on throughput. What this adds is memory: an endpoint that has failed
+    inside ENDPOINT_PENALTY sinks behind every endpoint that has not, oldest
+    failure first. Without it, rotation is pointless -- rank() re-elects the
+    fastest gateway every time, which on 2026-12-10 meant rewriting the
+    profile at 13:14 with the same broken endpoint it already had.
+
+    When every endpoint is penalised the memory has nothing left to
+    discriminate with, so it is ignored for this run rather than leaving the
+    van parked behind a stale verdict.
+    """
+    now = time.time() if now is None else now
+    failed = {key: at for key, at in endpoint_state()['failed'].items()
+              if now - at < ENDPOINT_PENALTY}
+    plan = [(address, port) for address in remotes for port in REMOTE_PORTS]
+    if plan and all(endpoint_key(item) in failed for item in plan):
+        failed = {}
+    # Stable: unpenalised endpoints keep rank()'s order, penalised ones follow
+    # with the longest-ago failure retried first.
+    return sorted(plan, key=lambda item: failed.get(endpoint_key(item), 0))
+
+
+def rotated_recently():
+    try:
+        with open(ROTATE_STAMP, encoding='utf-8') as handle:
+            return (time.time() - float(handle.read().strip())) < ROTATE_COOLDOWN
+    except (OSError, ValueError):
+        return False
+
+
+def rotate():
+    """Move the tunnel onto a different endpoint. Returns what happened.
+
+    This is the failover Gluetun cannot do for itself. The endpoint in use is
+    recorded as failed first, so that even if this run dies before writing
+    anything the next one will not choose it again.
+    """
+    current = active_endpoint()
+    if current:
+        penalise(current)
+    material = existing_material()
+    if material is None:
+        # No usable certificate in the profile. Rotating would write a profile
+        # that cannot authenticate; the renewal path below handles this.
+        return 'incomplete'
+    try:
+        addresses = candidates()
+    except (OSError, json.JSONDecodeError):
+        # Riseup's API is unreachable even though the van has internet -- a
+        # venue blocking it, or a captive portal. The gateways already in the
+        # profile are still the best list available, and rotating between
+        # their ports is the whole point.
+        addresses = current_remotes()
+    if not addresses:
+        return 'incomplete'
+    remotes = rank(addresses)[:REMOTES_MAX]
+    plan = endpoint_plan(remotes)
+    if not plan:
+        return 'incomplete'
+    os.makedirs(os.path.dirname(PROFILE), exist_ok=True)
+    fd = os.open(PENDING, os.O_WRONLY | os.O_CREAT, 0o600)
+    os.close(fd)
+    write(build(plan, *material))
+    # Stamp before the rebuild, not after: a run killed inside
+    # restart_vpn_and_clients() must not come straight back and rotate again.
+    rotate_stamp()
+    if not container_exists():
+        return 'rotated'
+    try:
+        restart_vpn_and_clients()
+    except RuntimeError:
+        # The endpoint just chosen may be as dead as the one it replaced. That
+        # is an ordinary outcome of walking a list, not a failure worth a
+        # failed unit and an alert -- the next run rotates again, and the
+        # clients have already been recreated into the live namespace.
+        return 'rotated'
+    return 'rotated'
+
+
+def rotate_stamp():
+    try:
+        pathlib.Path(ROTATE_STAMP).write_text(str(time.time()), encoding='utf-8')
+    except OSError:
+        pass
+
+
+def emit_metrics(state):
+    """Publish what rotation is doing, so a stuck tunnel is visible.
+
+    The textfile directory is monitoring's, and absent when monitoring is off.
+    """
+    if not os.path.isdir(METRIC_DIR):
+        return
+    status, streak = health()
+    endpoint = active_endpoint() or ('none', 0)
+    saved = endpoint_state()
+    now = time.time()
+    penalised = sum(1 for at in saved['failed'].values() if now - at < ENDPOINT_PENALTY)
+    lines = [
+        '# HELP frey_vpn_tunnel_failing Tunnel unable to carry traffic while this van has internet.',
+        '# TYPE frey_vpn_tunnel_failing gauge',
+        'frey_vpn_tunnel_failing %d' % (1 if state == 'stuck' else 0),
+        '# HELP frey_vpn_health_failing_streak Gluetun healthchecks failed in a row.',
+        '# TYPE frey_vpn_health_failing_streak gauge',
+        'frey_vpn_health_failing_streak %d' % streak,
+        '# HELP frey_vpn_endpoint_rotations_total Times the tunnel has been moved to another endpoint.',
+        '# TYPE frey_vpn_endpoint_rotations_total counter',
+        'frey_vpn_endpoint_rotations_total %d' % saved['rotations'],
+        '# HELP frey_vpn_endpoints_penalised Endpoints currently known to have failed.',
+        '# TYPE frey_vpn_endpoints_penalised gauge',
+        'frey_vpn_endpoints_penalised %d' % penalised,
+        '# HELP frey_vpn_endpoint_in_use The single endpoint Gluetun is dialling.',
+        '# TYPE frey_vpn_endpoint_in_use gauge',
+        'frey_vpn_endpoint_in_use{address="%s",port="%s",status="%s"} 1' % (endpoint[0], endpoint[1], status or 'absent'),
+        '# HELP frey_vpn_renew_last_run_seconds Unix time this helper last ran.',
+        '# TYPE frey_vpn_renew_last_run_seconds gauge',
+        'frey_vpn_renew_last_run_seconds %d' % int(now),
+    ]
+    try:
+        tmp = METRIC_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            handle.write('\n'.join(lines) + '\n')
+        os.replace(tmp, METRIC_FILE)
+    except OSError:
+        pass
 
 
 def network_namespace(container):
@@ -465,30 +748,68 @@ def main():
     # sitting in an abandoned network namespace has no route out, and no
     # amount of correct certificate or gateway state fixes that.
     if rejoin_stranded_clients():
+        emit_metrics('rejoined')
         print('rejoined')
         return
+    # A tunnel that cannot carry traffic outranks every probe below it, and
+    # has to be judged before them rather than after. Reachability said all
+    # eight gateways were fine for the whole thirteen hours of the 2026-12-10
+    # outage, so this function returned `unchanged` 13 times while Gluetun
+    # restarted the VPN 3,499 times against one endpoint that answered TLS and
+    # routed nothing. The healthcheck knew; nothing asked it.
+    #
+    # still_valid() guards the branch because an expiring certificate also
+    # makes the tunnel fail its healthcheck, and no endpoint on earth fixes
+    # that -- the renewal path below does, and rewrites the profile anyway.
+    if tunnel_is_failing() and still_valid():
+        if not have_internet():
+            # Parked off-grid. The tunnel is correctly down, every endpoint
+            # would fail alike, and rotating would burn through the whole menu
+            # penalising endpoints that were never at fault.
+            emit_metrics('offline')
+            print('offline')
+            return
+        if rotated_recently():
+            emit_metrics('stuck')
+            print('deferred')
+            return
+        outcome = rotate()
+        emit_metrics('stuck')
+        print(outcome)
+        return
     material = existing_material() if still_valid() else None
-    # Two independent reasons to rewrite the profile: the certificate is near
-    # expiry, or the gateways in it have gone away. Only ever checking the
-    # first is what left the tunnel pointed at a dead gateway indefinitely.
-    if material and not profile_ports_are_stale() and reachable(current_remotes()):
+    # Three independent reasons to rewrite the profile: the certificate is near
+    # expiry, the ports on offer are stale, or the gateways have gone away.
+    # Only ever checking the first is what left the tunnel pointed at a dead
+    # gateway indefinitely.
+    #
+    # A healthy tunnel settles liveness by itself and skips the probe entirely:
+    # eight TCP handshakes to Riseup are pointless when traffic is demonstrably
+    # flowing through one of them, and skipping them is what makes running this
+    # every couple of minutes cost nothing.
+    if material and not profile_ports_are_stale() and (tunnel_is_healthy() or reachable(current_remotes())):
         if '--restart' in sys.argv and os.path.exists(PENDING):
             if not container_exists():
                 # A first install, mid-deploy: Compose has not created the
                 # tunnel yet and will start it on this very profile.
+                emit_metrics('ok')
                 print('unchanged')
                 return
             if tunnel_is_current():
                 os.unlink(PENDING)
+                emit_metrics('ok')
                 print('unchanged')
                 return
             if restarted_recently():
                 # Leave the marker: the next run reconnects instead.
+                emit_metrics('ok')
                 print('deferred')
                 return
             restart_vpn_and_clients()
+            emit_metrics('ok')
             print('reconnected')
             return
+        emit_metrics('ok')
         print('unchanged')
         return
     # The gateways did not answer. Before believing they are gone -- which
@@ -497,6 +818,7 @@ def main():
     # exactly the same probes, and the hook fires the instant it comes back,
     # so the probe can fail while the API fetch a moment later succeeds.
     if not have_internet():
+        emit_metrics('offline')
         print('offline')
         return
     try:
@@ -512,12 +834,17 @@ def main():
         # A ValueError is deliberately NOT caught: that is candidates() finding
         # no usable gateway in a response it did parse, which means Riseup
         # changed something and somebody does need to know.
+        emit_metrics('offline')
         print('offline')
         return
     remotes = rank(addresses)[:REMOTES_MAX]
     if material is None:
         material = obtain()
-    profile = build(remotes, *material)
+    # endpoint_plan() rather than the bare gateway order: a certificate
+    # renewal must not quietly re-elect the endpoint rotation has just proved
+    # cannot carry traffic, which is how a rewrite at 13:14 on 2026-12-10 put
+    # the tunnel back onto the gateway it had been failing against since 10:38.
+    profile = build(endpoint_plan(remotes), *material)
     # Mark before writing, and whether or not --restart was asked for. Gluetun
     # goes on serving the profile it started with, so a rewritten file changes
     # nothing until the tunnel is rebuilt -- and the deploy step that rewrites
@@ -528,6 +855,7 @@ def main():
     fd = os.open(PENDING, os.O_WRONLY | os.O_CREAT, 0o600)
     os.close(fd)
     write(profile)
+    emit_metrics('ok')
     print('updated')
     # The first rebuild always goes ahead, so a genuine recovery is never
     # slowed; only a second one inside the cooldown waits for the next run,
@@ -535,6 +863,40 @@ def main():
     # still on disk, so nothing is lost by waiting.
     if '--restart' in sys.argv and container_exists() and not restarted_recently():
         restart_vpn_and_clients()
+
+
+def status():
+    """Report what the tunnel is doing without changing any of it.
+
+    `frey-riseup-renew status` used to fall through to a full run and print
+    its one-word outcome, so during the 2026-12-10 diagnosis it answered
+    `unchanged` -- which was true of the profile and said nothing about a
+    tunnel that had been failing for thirteen hours. The whole point of a
+    status verb is that it is safe to run while diagnosing, so this one
+    probes nothing and writes nothing.
+    """
+    state, streak = health()
+    endpoint = active_endpoint()
+    saved = endpoint_state()
+    now = time.time()
+    print('tunnel:         %s (failing streak %d)' % (state or 'absent', streak))
+    print('endpoint:       %s' % ('%s:%d' % endpoint if endpoint else 'unknown'))
+    print('verdict:        %s' % ('cannot carry traffic' if tunnel_is_failing() else 'ok'))
+    print('rotations:      %d' % saved['rotations'])
+    print('last rotation:  %s' % ('within %ds' % ROTATE_COOLDOWN if rotated_recently() else 'not recently'))
+    offered = re.findall(r'^remote\s+\S+\s+\d+', _profile_or_empty(), re.M)
+    print('profile offers: %d endpoint(s) across %d gateway(s); Gluetun uses only the first'
+          % (len(offered), len(current_remotes())))
+    penalised = {key: at for key, at in saved['failed'].items() if now - at < ENDPOINT_PENALTY}
+    if penalised:
+        print('failed recently:')
+        for key, at in sorted(penalised.items(), key=lambda item: item[1], reverse=True):
+            print('  %-24s %d min ago' % (key, int((now - at) / 60)))
+    else:
+        print('failed recently: none')
+    for item in endpoint_plan(current_remotes())[:3]:
+        print('next choice:    %s:%d' % item)
+        break
 
 
 def locked_main():
@@ -562,6 +924,11 @@ def locked_main():
 
 if __name__ == '__main__':
     try:
+        # status takes no lock: it must stay answerable while a run owns one,
+        # which is exactly when somebody is trying to find out what is wrong.
+        if 'status' in sys.argv[1:]:
+            status()
+            sys.exit(0)
         locked_main()
     except Exception as exc:
         print('Riseup renewal failed: ' + type(exc).__name__, file=sys.stderr)
