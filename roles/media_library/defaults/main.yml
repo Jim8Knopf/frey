@@ -94,6 +94,9 @@ media_library:
     crf: 20
     # 2 of 4 cores, matching the container's own cap. Raising this cannot help
     # -- the cgroup refuses it -- and lowering it only makes the job longer.
+    # Confirmed during the LOTR 1978 encode on 2026-12-21: ffmpeg sat at 199%
+    # of one core against a `cpu.max` of `200000 100000`, so the cgroup and not
+    # the thread count is what bounds it. Don't go looking for speed here.
     threads: 2
     nice: 19
     # AAC, and 5.1 at most. The sources carry TrueHD 7.1, which no client here

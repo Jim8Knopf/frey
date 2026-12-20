@@ -252,6 +252,16 @@ still apply, and a `--only` that matches nothing **refuses** rather than
 falling back to whatever was first. It deliberately does not narrow
 `frey_transcode_candidates`, which has to keep counting the whole backlog.
 
+**Expect 0.6–0.8x realtime, so budget hours and walk away.** A VC-1 source is
+the slow end of that: 0.67x measured on 2026-12-21, because the software VC-1
+decode is paid on top of the x264 encode, against 0.829x measured for an
+H.264 source. The encoder sat at **199% of one core against the container's
+`cpu.max` of 2.0**, so the cgroup bounds it, not `threads` — there is no speed
+to be found in that setting, and a 133-minute film is therefore a three-hour
+job. Measure with the encoder's own read position
+(`/proc/<pid>/fdinfo/<fd>` for the source file) rather than the size of the
+output, which tracks scene complexity and not progress.
+
 **It runs on the Pi, which is the slow option, because the network is
 slower.** Pulling 28 GB to a laptop over 35 Mbit/s costs ~1.8 h before any
 encoding starts and the result has to come back; the Pi reads and writes the
