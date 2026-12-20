@@ -281,6 +281,17 @@ refusals are the design:
   away from re-downloading the 28 GB original over a metered uplink. If the
   unmonitor cannot be confirmed, the encode never begins — a two-hour job is
   not started unless it can be finished safely.
+
+  **That guard was inert when the tool was run by hand**, which is how the
+  tool is meant to be used. Radarr's key lives in `transcode.env`, the
+  systemd unit loads it as an `EnvironmentFile`, and a human shell does not —
+  so every Radarr call returned nothing and the run reported `radarr: not
+  tracked, or unreachable`, which is also exactly what a movie Radarr does not
+  know looks like. The tool now reads that file itself when the environment
+  has no key, and **refuses outright** when there is no key in either place:
+  with no key the unmonitor can neither be done nor checked, and proceeding is
+  the dangerous direction. Found 2026-12-21, against a title that happened to
+  be unmonitored already.
 - **The output must verify**: ffprobe as H.264, carry audio, and match the
   source duration within `duration_tolerance_s`. A truncated encode is the
   failure that matters and that is where it shows up.

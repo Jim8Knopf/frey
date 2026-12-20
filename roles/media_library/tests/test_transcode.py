@@ -115,7 +115,7 @@ if argv[0] == "exec":
     if container == "radarr":
         method = argv[argv.index("-X") + 1] if "-X" in argv else "GET"
         url = argv[-1]
-        body = sys.stdin.read() if not sys.stdin.isatty() else ""
+        body = sys.stdin.read() if "-i" in argv else ""
         log({"radarr": method + " " + url, "body": body[:80]})
         if method == "GET" and url.endswith("/api/v3/movie"):
             print(json.dumps(scenario.get("radarr_movies", [])))
@@ -182,6 +182,7 @@ class TranscodeTest(unittest.TestCase):
                 "unmonitor_in_radarr": True,
                 "state_dir": str(self.state),
                 "lock_file": str(self.root / "lock"),
+                "env_file": str(self.root / "transcode.env"),
             }},
         )
         self.script = self.root / "frey-transcode"
@@ -244,7 +245,11 @@ class TranscodeTest(unittest.TestCase):
         return "/data/media/" + str(Path(path).relative_to(self.media))
 
     def run_tool(self, *args):
+        # DEVNULL, not inherited: the tool execs a stubbed `docker`, and an
+        # inherited stdin that never reaches EOF makes any stub that reads it
+        # hang the suite.
         return subprocess.run([str(self.script), *args], env=self.env,
+                              stdin=subprocess.DEVNULL,
                               capture_output=True, text=True)
 
     def calls(self):
@@ -501,6 +506,36 @@ class TranscodeTest(unittest.TestCase):
         self.run_tool("status", "--only", "One")
         text = (self.metrics / "media_transcode.prom").read_text()
         self.assertIn("frey_transcode_candidates 2", text)
+
+    # -- the Radarr key --------------------------------------------------
+
+    def test_the_key_is_read_from_the_environment_file_when_run_by_hand(self):
+        """The systemd unit loads the EnvironmentFile; a human does not, and
+        every Radarr call then returned None -- reported as "not tracked",
+        indistinguishable from a movie Radarr does not know."""
+        film = self.add_film("ByHand.mkv", bitrate=20_000_000)
+        self.write_scenario([film])
+        (self.root / "transcode.env").write_text(
+            "# managed by ansible\nFREY_RADARR_API_KEY=testkey\n")
+        del self.env["FREY_RADARR_API_KEY"]
+        out = self.run_tool("run").stdout
+        self.assertNotIn("not tracked", out)
+        self.assertEqual(len(self.encodes()), 1)
+        puts = [c for c in self.calls()
+                if "radarr" in c and c["radarr"].startswith("PUT")]
+        self.assertTrue(puts, "never unmonitored, so the key never arrived")
+
+    def test_no_key_anywhere_refuses_rather_than_encoding_unguarded(self):
+        """With no key the unmonitor cannot be done OR checked, so proceeding
+        would leave a monitored movie below cutoff -- one RSS run from
+        re-downloading the original over a metered uplink."""
+        film = self.add_film("NoKey.mkv", bitrate=20_000_000)
+        self.write_scenario([film])
+        del self.env["FREY_RADARR_API_KEY"]
+        result = self.run_tool("run")
+        self.assertEqual(self.encodes(), [])
+        self.assertIn("REFUSED", result.stdout)
+        self.assertTrue(film[0].exists())
 
     def test_metrics_are_written(self):
         film = self.add_film("Metric.mkv", bitrate=20_000_000)

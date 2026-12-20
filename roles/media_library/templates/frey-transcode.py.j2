@@ -35,7 +35,9 @@
 #    monitored, its next RSS run sees a file below the HD-1080p profile's
 #    Remux-1080p cutoff and re-downloads the 28 GB original over a metered
 #    uplink. Doing the bookkeeping first means a 2-hour job is never begun
-#    unless it can be finished safely.
+#    unless it can be finished safely. With no API key the unmonitor can
+#    neither be done nor checked, so that is a refusal and not a shrug --
+#    see radarr_key(), which is the bug this had when run by hand.
 #
 # 5. The filename does not change. It is tempting to rewrite "REMUX VC-1" into
 #    something truthful, but a rename risks breaking the library's match for
@@ -102,6 +104,7 @@ CFG = {
     "owner_gid": {{ media.user.gid | int }},
     "radarr_url": "http://127.0.0.1:7878",
     "radarr_container": "radarr",
+    "env_file": {{ media_library.transcode.env_file | to_json }},
 }
 
 # Overridable only so the tests can point at a fixture tree and a stub docker.
@@ -361,8 +364,42 @@ def gates(candidate):
 # is default-deny from the Docker bridges and these ports are not published.
 # -----------------------------------------------------------------------------
 
-def radarr_api(method, path, payload=None):
+def radarr_key():
+    """Radarr's API key, from the environment or from the file systemd uses.
+
+    The systemd unit loads `env_file` as an EnvironmentFile, so a timer run
+    always has the key. A HUMAN running `frey-transcode run` -- which the
+    README presents as the normal way to use this -- does not, and every
+    Radarr call then returned None. That reported as "radarr: not tracked, or
+    unreachable", indistinguishable from a movie Radarr genuinely does not
+    know, and the run continued WITHOUT the unmonitor that safety property 4
+    is about. Caught 2026-12-21 against LOTR 1978, which happened to be
+    unmonitored already; a monitored title would have been one RSS run from
+    re-downloading the 22 GB original over a metered uplink.
+
+    So the file is the fallback, parsed as systemd parses it: KEY=VALUE, with
+    blanks and # comments skipped. Returns "" when there is no key anywhere,
+    which callers must treat as a refusal, not as an absent movie.
+    """
     key = os.environ.get("FREY_RADARR_API_KEY", "")
+    if key:
+        return key
+    try:
+        with open(CFG["env_file"]) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, _, value = line.partition("=")
+                if name.strip() == "FREY_RADARR_API_KEY":
+                    return value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def radarr_api(method, path, payload=None):
+    key = radarr_key()
     if not key:
         return None
     url = CFG["radarr_url"] + path
@@ -495,6 +532,11 @@ def convert(candidate, dry_run):
 
     movie = None
     if CFG["unmonitor_in_radarr"]:
+        if not radarr_key():
+            log("  REFUSED: no Radarr API key in the environment or %s, so the "
+                "unmonitor cannot be done or even checked. Not starting the "
+                "encode." % CFG["env_file"])
+            return "radarr-refused"
         movie = radarr_movie_for(path)
         if movie is None:
             log("  radarr: not tracked, or unreachable - nothing to unmonitor")

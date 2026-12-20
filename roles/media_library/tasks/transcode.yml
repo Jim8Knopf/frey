@@ -20,7 +20,7 @@
 
 - name: Create the directory for the transcode environment file
   ansible.builtin.file:
-    path: /etc/frey
+    path: "{{ media_library.transcode.env_file | dirname }}"
     state: directory
     owner: root
     group: root
@@ -33,7 +33,7 @@
 - name: Install the transcode environment file
   ansible.builtin.template:
     src: transcode.env.j2
-    dest: /etc/frey/transcode.env
+    dest: "{{ media_library.transcode.env_file }}"
     owner: root
     group: root
     mode: "0600"

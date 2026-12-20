@@ -7,7 +7,7 @@ Wants=docker.service
 
 [Service]
 Type=oneshot
-EnvironmentFile=/etc/frey/transcode.env
+EnvironmentFile={{ media_library.transcode.env_file }}
 ExecStart=/usr/local/bin/frey-transcode run
 # A film is 2-3 hours at the 0.829x this Pi manages, and max_per_run is 1, so
 # six hours is generous for one file and still bounds a wedged ffmpeg. The

@@ -25,7 +25,7 @@
     - /etc/systemd/system/frey-transcode.timer
     - /etc/systemd/system/frey-transcode.service
     - /usr/local/bin/frey-transcode
-    - /etc/frey/transcode.env
+    - "{{ media_library.transcode.env_file }}"
     - "{{ frey.base_dir }}/metrics/textfile/media_transcode.prom"
   register: transcode_removed
   tags: [media, media_library, transcode]

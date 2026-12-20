@@ -129,6 +129,11 @@ media_library:
     unmonitor_in_radarr: true
     state_dir: /var/lib/frey-transcode
     lock_file: /run/frey-transcode.lock
+    # Radarr's API key, 0600 and root-owned. The systemd unit loads it as an
+    # EnvironmentFile, and the tool reads this same file directly when it is
+    # run by hand -- which is the documented way to run it, and which
+    # therefore must not silently lose the Radarr guard.
+    env_file: /etc/frey/transcode.env
 
   # ----------------------------------------------------------------------------
   # NAVIDROME SMART PLAYLISTS
