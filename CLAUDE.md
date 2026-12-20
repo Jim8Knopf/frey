@@ -63,6 +63,7 @@ Run from the repo root on a machine that can reach the Pi:
 scripts/monitoring-check.sh            # every target up, rules loaded, collectors fresh
 scripts/monitoring-check.sh --test     # prove a notification reaches the phone
 scripts/identity-check.sh              # assert SSO is actually enforcing
+scripts/audiobook-check.sh             # why a requested audiobook has not arrived
 scripts/media-check-updates.sh         # pinned image versions vs upstream (needs internet)
 scripts/test-portal-logic.py           # captive-portal accept logic, offline
 scripts/test-media-dns-upstream.py     # media resolver upstream selection, offline
@@ -274,8 +275,31 @@ the inodes), `frey-riseup-renew` on every run (≤1 h, reports `rejoined`), and
 the critical `FreyVpnClientsStranded` alert after 10 minutes, which means the
 *guard* is broken rather than that Gluetun restarted. The guard shares the
 Riseup helper's lock, because two concurrent `compose up --force-recreate`
-runs on one service is the only way it could do harm. See
-`roles/media_acquisition/README.md`.
+runs on one service is the only way it could do harm. The helper's timer now
+runs every **2 min**, not hourly. See `roles/media_acquisition/README.md`.
+
+**Nothing downloading with Gluetun `unhealthy` while every gateway answers is
+a dead *exit*, not a dead gateway.** A Riseup endpoint can complete TLS, push
+a config, bring `tun0` up and answer ICMP on its own tunnel address while
+forwarding nothing onwards. On 2026-12-10 that cost thirteen hours and 3,499
+VPN restarts against one endpoint, with `generate_204` answering 204 on the
+host throughout. **Gluetun does not fail over**: it parses `riseup.conf`,
+takes the FIRST `remote` as its only endpoint and renders
+`/etc/openvpn/target.ovpn` with that one line, so a 24-remote profile dials
+one `address:port` forever and the other 23 are a menu, not a fallback chain
+(`docker exec gluetun grep '^remote ' /etc/openvpn/target.ovpn` is the proof).
+Failing over is therefore `frey-riseup-renew`'s job, and it now rotates to
+another `(gateway, port)` whenever the healthcheck fails `UNHEALTHY_STREAK`
+times **and** the van has internet — never off-grid, where every endpoint
+fails alike. It remembers failures for 6 h in `/run/frey-riseup-endpoints.json`,
+because `rank()` orders by latency and the broken gateway was the nearest, so
+without that memory every rewrite re-elects it — which is exactly what the
+13:14 rewrite did that day. **Reachability cannot see this fault**: all eight
+gateways accepted TCP/80 the whole time, which is the same "a reachable port
+is not a usable transport" trap as the port-80 proxy, one layer further out.
+`frey-riseup-renew status` now answers it directly (it used to run a full pass
+and print `unchanged`, which was true of the profile and silent about the
+tunnel), and `FreyVpnTunnelCannotConnect` fires critical after 45 min.
 
 **Nothing in any *arr searches its own back catalogue**, so a missing-episode
 backlog never shrinks on its own: RSS Sync only shows what indexers publish
@@ -302,6 +326,28 @@ a known hostname answers from **cache** long after the upstream died
 name), and a reserved TLD like `.invalid` is answered **locally** without ever
 consulting the upstream. Read the **output**, not the exit status — `nslookup`
 exits non-zero for NXDOMAIN as well as for a timeout.
+
+**An audiobook request crosses five services, and a fault in any of them is
+invisible.** Four sat unfulfilled from 27 October to 8 December 2026 because
+each fault looked like nothing: Byparr's pid cgroup refused forks so the only
+Cloudflare-tagged indexer failed every check; the gate's revalidation then
+re-banned it every retry, because Prowlarr resets `disabledTill` to
+failure+24h on each failure — **a ban that exists is normal here, a ban whose
+deadline keeps moving is the fault**; 130 directories in the shared media tree
+were root-owned without group write, so imports died with `EACCES`; and all
+eight Chaptarr authors were unmonitored, which makes `wanted/missing` 0 and
+means nothing is ever searched. `frey-audiobook-pipeline` now exports all of
+that (`frey-audiobook-pipeline status`), with `scripts/audiobook-check.sh` as
+the on-demand half. **Read the AGE of an error, not just its existence** — two
+of the four messages on screen that day were six days stale, and reading them
+as current sent the diagnosis to the wrong service twice.
+
+**Chaptarr's image ships no `curl`,** only GNU wget — which is why its
+healthcheck is disabled, and why anything talking to it over
+`docker exec curl` exits 127 and fails *silently*: the caller reads it as "the
+app is not answering" and skips it. That is how `chaptarr` sat in
+`backfill.services` doing nothing. Use the curl-or-wget form the backfill and
+the collector both carry.
 
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
 competes with the gateway for CPU, so quality profiles chase direct play
