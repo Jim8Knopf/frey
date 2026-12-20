@@ -387,6 +387,30 @@ a monitored movie whose file has dropped below the profile cutoff is one RSS
 run away from re-downloading the 28 GB original. Timer ships disabled; see
 `roles/media_library/README.md`.
 
+**A tool that has been deployed for two weeks is not a tool that has run.**
+`frey-transcode` shipped on 2026-12-08, reported `gates: clear`, and the one
+file it existed for was still VC-1 on 2026-12-21 — Jellyfin logged six
+abandoned transcodes of it at 0.885x the night before. Three separate faults
+were waiting for the first live run, and none of them is visible from
+`status` or `--dry-run`:
+
+- **`--only` is how you convert the film somebody is waiting for.** The scan
+  returns the library in `os.walk` order and `max_per_run` is 1, so a bare
+  `run` converts whichever file the walk reached first — which was a different
+  film, three runs and ~8 hours away from this one.
+- **The library is mounted read-only in jellyfin**, so an encode aimed beside
+  the original dies on `Error opening output … Read-only file system` the
+  instant ffmpeg opens it. It is staged in `/transcodes` instead — read-write,
+  same filesystem, so the swap is still two renames.
+- **Run by hand, the Radarr guard was inert.** The key lives in an
+  `EnvironmentFile` that only the systemd unit loads, and an empty key read
+  downstream as "Radarr does not know this movie". It now reads that file
+  itself and **refuses** without a key. Related: `--tags transcode` used to
+  overwrite that file with an *empty* key, because `media_secrets` is built by
+  tasks that did not carry the tag — a green `changed=1` that disarmed the
+  guard. **Any template rendering a secret behind `| default('')` can do
+  this**; the task now refuses to write an empty value at all.
+
 ### Monitoring
 
 Four independently switchable layers: metrics (Prometheus, node-exporter,
