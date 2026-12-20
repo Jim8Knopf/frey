@@ -295,6 +295,15 @@ refusals are the design:
 - **The output must verify**: ffprobe as H.264, carry audio, and match the
   source duration within `duration_tolerance_s`. A truncated encode is the
   failure that matters and that is where it shows up.
+- **The encode is written to jellyfin's `/transcodes` mount, not beside the
+  film.** The library is mounted **read-only** in that container — correctly,
+  since a media server has no business writing it — so an output aimed beside
+  the original dies the moment ffmpeg opens it:
+  `Error opening output ... Read-only file system`. That is exactly how the
+  first live run ended, on 2026-12-21. `/transcodes` is read-write and on the
+  *same filesystem* as the library, so the verified result is renamed into
+  place and the swap below is still two renames on one filesystem. Jellyfin's
+  own playback transcodes go to `/config/cache`, so nothing else writes there.
 - **The swap is two renames on one filesystem**, so there is no window with a
   half-written file. A crash between them leaves a visible `.frey-old` beside
   the film, and the next run **refuses to touch that title** until somebody

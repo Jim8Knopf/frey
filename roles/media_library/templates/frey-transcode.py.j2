@@ -79,6 +79,19 @@ CFG = {
     "enabled": {{ media_library.transcode.enabled | bool }},
     "media_dir": {{ (media.data_dir ~ '/media') | to_json }},
     "container_media_dir": "/data/media",
+    # WHERE THE ENCODE IS WRITTEN, AND WHY IT IS NOT NEXT TO THE FILM.
+    #
+    # jellyfin mounts the library READ-ONLY -- correctly: a media server has no
+    # business writing the library. So ffmpeg cannot create the .frey.part
+    # beside the original, and the first live run died instantly with
+    # "Error opening output ... Read-only file system". Its /transcodes mount is
+    # read-write and on the SAME filesystem as the library, so the encode lands
+    # there and is renamed into place once it verifies -- which keeps the swap
+    # two renames on one filesystem, the property the whole safety argument
+    # rests on. Jellyfin's own playback transcodes go to /config/cache, so
+    # nothing else writes here.
+    "staging_dir": {{ media_library.services.jellyfin.transcode_dir | to_json }},
+    "container_staging_dir": "/transcodes",
     "roots": {{ media_library.transcode.roots | to_json }},
     "reject_codecs": {{ media_library.transcode.reject_codecs | to_json }},
     "max_bitrate_bps": {{ (media_library.transcode.max_bitrate_mbps | float * 1000000) | int }},
@@ -327,6 +340,10 @@ def gates(candidate):
         blocked.append("the jellyfin container is not running, and it owns ffmpeg")
     if jellyfin_busy():
         blocked.append("jellyfin is already transcoding for somebody watching")
+    if not os.path.isdir(CFG["staging_dir"]):
+        blocked.append("the staging directory %s is missing, and the library "
+                       "is read-only inside jellyfin so there is nowhere else "
+                       "to write" % CFG["staging_dir"])
     try:
         load1 = os.getloadavg()[0]
         if load1 > CFG["max_load"]:
@@ -492,14 +509,19 @@ def encode_cmd(src_container, dst_container, info):
     return cmd
 
 
-def verify(dst_host, src_info):
-    """Everything that must be true before an original may be deleted."""
+def verify(dst_host, src_info, dst_container=None):
+    """Everything that must be true before an original may be deleted.
+
+    `dst_container` is passed while the output is still in the staging
+    directory, whose host path is not under the media tree and so cannot be
+    mapped by container_path().
+    """
     try:
         if os.path.getsize(dst_host) <= 0:
             return "output is empty"
     except OSError:
         return "output is missing"
-    info = summarise(probe(container_path(dst_host)))
+    info = summarise(probe(dst_container or container_path(dst_host)))
     if not info:
         return "output does not probe as a video file"
     if info["vcodec"] != "h264":
@@ -521,6 +543,9 @@ def convert(candidate, dry_run):
     base = os.path.basename(path)
     part_host = os.path.join(directory, base + ".frey.part")
     old_host = os.path.join(directory, base + ".frey-old")
+    staged_host = os.path.join(CFG["staging_dir"], base + ".frey.part")
+    staged_container = os.path.join(CFG["container_staging_dir"],
+                                    base + ".frey.part")
 
     est_mb = (info["duration"] * 5.0 * 1e6 / 8) / 1e6
     log("candidate %s" % base)
@@ -554,20 +579,30 @@ def convert(candidate, dry_run):
         return "dry-run"
 
     started = time.time()
-    cmd = encode_cmd(container_path(path), container_path(part_host), info)
-    log("  encoding (2 cores, nice %d) ..." % CFG["nice"])
+    cmd = encode_cmd(container_path(path), staged_container, info)
+    log("  encoding (2 cores, nice %d) into %s ..."
+        % (CFG["nice"], CFG["staging_dir"]))
     rc, out = run(cmd)
     if rc != 0:
         log("  encode failed rc=%d: %s" % (rc, out.strip()[:400]))
-        if os.path.exists(part_host):
-            os.unlink(part_host)
+        if os.path.exists(staged_host):
+            os.unlink(staged_host)
         return "encode-failed"
 
-    problem = verify(part_host, info)
+    problem = verify(staged_host, info, staged_container)
     if problem:
         log("  REFUSED to swap: %s" % problem)
-        os.unlink(part_host)
+        os.unlink(staged_host)
         return "verify-failed"
+
+    # Same filesystem, so this is a rename and not a 5 GB copy. Only now does
+    # anything appear beside the film, which keeps the leftover check honest.
+    try:
+        os.rename(staged_host, part_host)
+    except OSError as exc:
+        log("  could not move the verified encode into the library (%s)" % exc)
+        os.unlink(staged_host)
+        return "stage-failed"
 
     new_size = os.path.getsize(part_host)
     try:

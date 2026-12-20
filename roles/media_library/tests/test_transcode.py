@@ -103,8 +103,15 @@ if argv[0] == "exec":
         if mode == "fail":
             sys.stderr.write("x264 exploded\n")
             sys.exit(1)
-        host = scenario["container_to_host"]
-        local = host["prefix"] + dst[len(host["container_prefix"]):]
+        mounts = scenario["container_to_host"]
+        local = None
+        for cprefix in sorted(mounts, key=len, reverse=True):
+            if dst.startswith(cprefix):
+                local = mounts[cprefix] + dst[len(cprefix):]
+                break
+        if local is None:
+            sys.stderr.write("no mount maps %s\n" % dst)
+            sys.exit(1)
         with open(local, "wb") as fh:
             fh.write(b"\0" * scenario.get("output_bytes", 4096))
         # The output's own probe, declared by the test.
@@ -153,6 +160,8 @@ class TranscodeTest(unittest.TestCase):
         self.metrics.mkdir()
         self.stage = self.root / "stage"
         self.stage.mkdir()
+        self.staging = self.root / "appdata" / "jellyfin" / "transcodes"
+        self.staging.mkdir(parents=True)
         self.scenario_path = self.root / "scenario.json"
         self.calls_path = self.root / "calls.json"
         self.thermal = self.root / "temp"
@@ -167,7 +176,9 @@ class TranscodeTest(unittest.TestCase):
             media={"data_dir": str(self.root / "data"),
                    "user": {"uid": os.getuid(), "gid": os.getgid()}},
             media_secrets={"radarr": "testkey"},
-            media_library={"transcode": {
+            media_library={"services": {"jellyfin": {
+                "transcode_dir": str(self.staging)}},
+                "transcode": {
                 "enabled": True, "timer_enabled": False,
                 "timer_interval": "daily", "roots": ["movies"],
                 "reject_codecs": ["vc1"], "max_bitrate_mbps": 15,
@@ -227,9 +238,12 @@ class TranscodeTest(unittest.TestCase):
             "probes": probes,
             "output_probe": output_probe or probe_json(
                 duration=6000.0, bitrate=4_400_000, vcodec="h264"),
+            # Both of jellyfin's real mounts: the library read-only, and the
+            # staging directory read-write. The encode must land in the
+            # second, because ffmpeg cannot write into the first.
             "container_to_host": {
-                "prefix": str(self.media),
-                "container_prefix": "/data/media",
+                "/data/media": str(self.media),
+                "/transcodes": str(self.staging),
             },
             "radarr_movies": [{
                 "id": 5, "title": "A Film", "monitored": True,
@@ -506,6 +520,32 @@ class TranscodeTest(unittest.TestCase):
         self.run_tool("status", "--only", "One")
         text = (self.metrics / "media_transcode.prom").read_text()
         self.assertIn("frey_transcode_candidates 2", text)
+
+    # -- the read-only library -------------------------------------------
+
+    def test_the_encode_is_written_to_the_staging_dir_not_beside_the_film(self):
+        """jellyfin mounts the library READ-ONLY, so an encode aimed beside the
+        original dies with "Read-only file system" the moment it opens its
+        output -- which is what the first live run did. It must be written to
+        the read-write staging mount and renamed in once it verifies."""
+        film = self.add_film("Staged.mkv", bitrate=20_000_000)
+        self.write_scenario([film])
+        self.run_tool("run")
+        encoded = [c["ffmpeg"] for c in self.encodes()]
+        self.assertEqual(len(encoded), 1)
+        self.assertTrue(encoded[0].startswith("/transcodes/"),
+                        "ffmpeg aimed at %s, which is read-only" % encoded[0])
+        # ...and nothing is left behind in it afterwards.
+        self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_a_missing_staging_dir_defers_the_encode(self):
+        """Without it there is nowhere writable to put the output at all."""
+        film = self.add_film("NoStaging.mkv", bitrate=20_000_000)
+        self.write_scenario([film])
+        self.staging.rmdir()
+        out = self.run_tool("run").stdout
+        self.assertEqual(self.encodes(), [])
+        self.assertIn("staging directory", out)
 
     # -- the Radarr key --------------------------------------------------
 
