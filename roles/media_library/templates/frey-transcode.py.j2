@@ -99,6 +99,7 @@ CFG = {
     "min_size_bytes": {{ (media_library.transcode.min_size_mb | int) * 1024 * 1024 }},
     "preset": {{ media_library.transcode.preset | to_json }},
     "crf": {{ media_library.transcode.crf | int }},
+    "max_output_bps": {{ (media_library.transcode.max_output_mbps | float * 1000000) | int }},
     "threads": {{ media_library.transcode.threads | int }},
     "nice": {{ media_library.transcode.nice | int }},
     "audio_codec": {{ media_library.transcode.audio_codec | to_json }},
@@ -256,12 +257,28 @@ def find_candidates():
                     continue
                 if info["height"] > CFG["max_height"]:
                     continue
-                if info["already_ours"]:
-                    continue
                 out.append({"path": path, "size": size,
                             "info": info, "reasons": reasons,
+                            "ours": info["already_ours"],
                             "stray": stray_markers(dirpath)})
     return out
+
+
+# A file we converted is never re-converted automatically -- that is what
+# stops an encode loop -- but it must not become INVISIBLE either. LOTR 1978
+# came out of a four-hour encode at 15.1 Mbps, still over the threshold that
+# selected it, and the old `already_ours: continue` meant nothing would ever
+# mention it again. These two split the list so `convertible` drives the work
+# and the gauge, and `over_budget` gets reported.
+
+def convertible(candidates):
+    return [c for c in candidates if not c["ours"]]
+
+
+def over_budget(candidates):
+    """Our own outputs that still exceed the bitrate the AP can carry."""
+    return [c for c in candidates
+            if c["ours"] and c["info"]["bitrate"] > CFG["max_bitrate_bps"]]
 
 
 def select(candidates, only):
@@ -497,6 +514,15 @@ def encode_cmd(src_container, dst_container, info):
         "-c:v", "libx264", "-preset", CFG["preset"], "-crf", str(CFG["crf"]),
         "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
         "-threads", str(CFG["threads"]),
+    ]
+    # VBV. Half the candidate rule is "this bitrate is above what the AP
+    # carries", and CRF promises nothing about bitrate: LOTR 1978 left CRF 20
+    # at 15.1 Mbps, having been selected for being over 15. Without this the
+    # tool can spend four hours and fix only the codec.
+    if CFG["max_output_bps"] > 0:
+        cmd += ["-maxrate", str(CFG["max_output_bps"]),
+                "-bufsize", str(CFG["max_output_bps"] * 2)]
+    cmd += [
         "-c:a", CFG["audio_codec"], "-b:a", CFG["audio_bitrate"],
         "-ac", str(channels),
     ]
@@ -504,7 +530,9 @@ def encode_cmd(src_container, dst_container, info):
         cmd += ["-c:s", "copy"]
     # The marker is what tells our own ffmpeg apart from a playback transcode
     # in the busy gate, and what stops a converted file being re-converted.
-    cmd += ["-metadata", "comment=%s %s" % (MARKER, time.strftime("%Y-%m-%d")),
+    cmd += ["-metadata", "comment=%s %s crf%d maxrate%d"
+            % (MARKER, time.strftime("%Y-%m-%d"), CFG["crf"],
+               CFG["max_output_bps"]),
             "-f", "matroska", dst_container]
     return cmd
 
@@ -547,13 +575,17 @@ def convert(candidate, dry_run):
     staged_container = os.path.join(CFG["container_staging_dir"],
                                     base + ".frey.part")
 
-    est_mb = (info["duration"] * 5.0 * 1e6 / 8) / 1e6
+    # Was a hardcoded 5 Mbps, which is what made 15.1 Mbps a surprise. With
+    # VBV the ceiling is a real upper bound, so quote that.
+    est_bps = CFG["max_output_bps"] or 5000000
+    est_mb = (info["duration"] * est_bps / 8) / 1e6
     log("candidate %s" % base)
     for r in candidate["reasons"]:
         log("  reason: %s" % r)
-    log("  %.1f GB, %.0f min, %s, %.1f Mbps -> estimate ~%.1f GB at crf %d"
+    log("  %.1f GB, %.0f min, %s, %.1f Mbps -> at most ~%.1f GB "
+        "(crf %d capped at %.1f Mbps)"
         % (candidate["size"] / 1e9, info["duration"] / 60, info["vcodec"],
-           info["bitrate"] / 1e6, est_mb / 1000, CFG["crf"]))
+           info["bitrate"] / 1e6, est_mb / 1000, CFG["crf"], est_bps / 1e6))
 
     movie = None
     if CFG["unmonitor_in_radarr"]:
@@ -661,7 +693,7 @@ def convert(candidate, dry_run):
 # Metrics
 # -----------------------------------------------------------------------------
 
-def emit_metrics(candidates, results):
+def emit_metrics(candidates, results, stale=None):
     if not os.path.isdir(METRIC_DIR):
         return
     saved = 0
@@ -700,6 +732,12 @@ def emit_metrics(candidates, results):
         "# HELP frey_transcode_failures Conversions that did not complete on the last run.",
         "# TYPE frey_transcode_failures gauge",
         "frey_transcode_failures %d" % failed,
+        # Our own outputs that still exceed what the AP carries. A CRF encode
+        # promises nothing about bitrate, so a conversion can fix the codec
+        # and leave this at 1 -- which is exactly what LOTR 1978 did.
+        "# HELP frey_transcode_over_budget Converted files still above the bitrate the AP carries.",
+        "# TYPE frey_transcode_over_budget gauge",
+        "frey_transcode_over_budget %d" % len(stale or []),
     ]
     try:
         with open(path + ".tmp", "w") as fh:
@@ -713,8 +751,9 @@ def emit_metrics(candidates, results):
 # Entry points
 # -----------------------------------------------------------------------------
 
-def cmd_status(only=None):
-    scanned = find_candidates()
+def cmd_status(only=None, force=False):
+    found = find_candidates()
+    scanned = found if force else convertible(found)
     candidates = select(scanned, only)
     if only and not candidates:
         print("nothing below %s matches --only %r (%d candidate(s) in total)"
@@ -740,14 +779,25 @@ def cmd_status(only=None):
     if candidates:
         print("\n%d candidate(s): %.1f GB now, ~%.1f GB after"
               % (len(candidates), total_now / 1e9, total_est / 1e9))
+    stale = select(over_budget(found), only)
+    if stale and not force:
+        print("\nalready converted, and STILL over %.0f Mbps:"
+              % (CFG["max_bitrate_bps"] / 1e6))
+        for c in stale:
+            print("  %-50s %5.1f Mbps"
+                  % (os.path.basename(c["path"])[:50],
+                     c["info"]["bitrate"] / 1e6))
+        print("  these are not re-converted on their own; `run --force --only "
+              "<text>` does it")
     blocked = gates(None)
     print("\ngates: %s" % ("clear" if not blocked else "; ".join(blocked)))
-    emit_metrics(scanned, [])
+    emit_metrics(convertible(found), [], over_budget(found))
     return 0
 
 
-def cmd_run(dry_run, only=None):
-    scanned = find_candidates()
+def cmd_run(dry_run, only=None, force=False):
+    found = find_candidates()
+    scanned = found if force else convertible(found)
     candidates = select(scanned, only)
     if only and not candidates:
         log("nothing matches --only %r; refusing to convert something else"
@@ -781,7 +831,8 @@ def cmd_run(dry_run, only=None):
                 saved = 0
             done += 1
         results.append({"path": c["path"], "result": result, "saved": saved})
-    emit_metrics(find_candidates() if not dry_run else scanned, results)
+    after = find_candidates() if not dry_run else found
+    emit_metrics(convertible(after), results, over_budget(after))
     return 0 if all(r.get("result") in ("converted", "dry-run", "skipped")
                     for r in results) else 1
 
@@ -792,6 +843,10 @@ def main():
                     default="status")
     ap.add_argument("--dry-run", action="store_true",
                     help="decide everything, change nothing")
+    ap.add_argument("--force", action="store_true",
+                    help="also consider files this tool already converted; "
+                         "needed to re-encode one whose bitrate still exceeds "
+                         "the link budget")
     ap.add_argument("--only", metavar="TEXT", default=None,
                     help="only consider candidates whose path contains TEXT, "
                          "case-insensitively; everything else is left for a "
@@ -800,7 +855,7 @@ def main():
 
     os.makedirs(STATE_DIR, exist_ok=True)
     if args.action == "status":
-        return cmd_status(args.only)
+        return cmd_status(args.only, args.force)
 
     # One at a time, forever. Two encodes would both be inside the jellyfin
     # container's 2-core cap and would each take twice as long for no gain.
@@ -813,7 +868,7 @@ def main():
         log("another frey-transcode run holds the lock; nothing to do")
         return 0
     try:
-        return cmd_run(args.dry_run, args.only)
+        return cmd_run(args.dry_run, args.only, args.force)
     finally:
         lock.close()
 

@@ -88,10 +88,24 @@ media_library:
     # 0.385x -> 5.2 Mbps. medium is 2.2x slower AND produced the BIGGER file
     # on this content, so it buys nothing here.
     preset: veryfast
-    # CRF 20 is near-transparent at 1080p. All three candidates are animation,
-    # which is why it lands as low as ~4.5 Mbps; live action would land higher
-    # and that is correct behaviour, not a fault.
+    # CRF 20 is near-transparent at 1080p.
     crf: 20
+    # ...and CRF ALONE IS NOT ENOUGH, which cost a 4-hour encode to learn.
+    #
+    # Half the reason a file is a candidate is that its bitrate is above what
+    # the AP can carry, and a pure CRF encode makes no promise whatsoever about
+    # bitrate. LOTR 1978 came out of CRF 20 at **15.1 Mbps** against an
+    # estimate of 4.5 -- 1978 hand-drawn animation is full of film grain, and
+    # grain is the most expensive thing there is at a fixed quality target.
+    # The conversion fixed the codec and left the bandwidth problem exactly
+    # where it was, one notch under the threshold that selected it.
+    #
+    # So VBV caps it. CRF still drives quality, and still produces a small file
+    # for content that deserves one; this only binds when CRF would have
+    # overshot the link. 6 Mbps average with a 2-second buffer sits comfortably
+    # inside the ~15 Mbps the AP really carries, with room for the uplink radio
+    # that shares the band.
+    max_output_mbps: 6
     # 2 of 4 cores, matching the container's own cap. Raising this cannot help
     # -- the cgroup refuses it -- and lowering it only makes the job longer.
     # Confirmed during the LOTR 1978 encode on 2026-12-21: ffmpeg sat at 199%

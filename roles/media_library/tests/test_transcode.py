@@ -183,7 +183,8 @@ class TranscodeTest(unittest.TestCase):
                 "timer_interval": "daily", "roots": ["movies"],
                 "reject_codecs": ["vc1"], "max_bitrate_mbps": 15,
                 "max_height": 1080, "min_size_mb": 1,
-                "preset": "veryfast", "crf": 20, "threads": 2, "nice": 19,
+                "preset": "veryfast", "crf": 20, "max_output_mbps": 6,
+                "threads": 2, "nice": 19,
                 "audio_codec": "aac", "audio_bitrate": "384k",
                 "audio_max_channels": 6, "copy_subtitles": True,
                 # Neutralised so the tests measure the tool's decisions, not
@@ -520,6 +521,53 @@ class TranscodeTest(unittest.TestCase):
         self.run_tool("status", "--only", "One")
         text = (self.metrics / "media_transcode.prom").read_text()
         self.assertIn("frey_transcode_candidates 2", text)
+
+    # -- the bitrate ceiling ---------------------------------------------
+
+    def test_the_encode_is_capped_at_the_link_budget(self):
+        """CRF promises nothing about bitrate. LOTR 1978 left a CRF 20 encode
+        at 15.1 Mbps -- still over the 15 Mbps that selected it -- so four
+        hours bought a codec fix and no bandwidth fix. VBV is what makes the
+        output bitrate a guarantee rather than a hope."""
+        film = self.add_film("Grainy.mkv", bitrate=22_000_000, vcodec="vc1")
+        self.write_scenario([film])
+        self.run_tool("run")
+        args = self.encodes()[0]["args"]
+        self.assertIn("-maxrate 6000000", args)
+        self.assertIn("-bufsize 12000000", args)
+
+    def test_our_own_output_still_over_budget_is_reported(self):
+        """`already_ours` stops an encode loop, and used to make this
+        invisible forever: the file was skipped silently while still being
+        unplayable for the very reason it was selected."""
+        film = self.add_film("Ours.mkv", bitrate=15_100_000,
+                             comment="frey-transcode 2026-12-21 crf20 maxrate0")
+        self.write_scenario([film])
+        out = self.run_tool("status").stdout
+        self.assertIn("STILL over", out)
+        self.assertIn("15.1 Mbps", out)
+        text = (self.metrics / "media_transcode.prom").read_text()
+        self.assertIn("frey_transcode_over_budget 1", text)
+        # ...and it is still not converted without being asked.
+        self.run_tool("run")
+        self.assertEqual(self.encodes(), [])
+
+    def test_force_reconverts_one_of_our_own(self):
+        film = self.add_film("Ours.mkv", bitrate=15_100_000,
+                             comment="frey-transcode 2026-12-21 crf20 maxrate0")
+        self.write_scenario([film])
+        self.run_tool("run", "--force", "--only", "Ours")
+        self.assertEqual(len(self.encodes()), 1)
+
+    def test_a_converted_file_within_budget_is_not_reported(self):
+        """Only the ones that missed the target, or the report is noise."""
+        film = self.add_film("Fine.mkv", bitrate=4_400_000,
+                             comment="frey-transcode 2026-12-21 crf20 maxrate6000000")
+        self.write_scenario([film])
+        out = self.run_tool("status").stdout
+        self.assertNotIn("STILL over", out)
+        text = (self.metrics / "media_transcode.prom").read_text()
+        self.assertIn("frey_transcode_over_budget 0", text)
 
     # -- the read-only library -------------------------------------------
 

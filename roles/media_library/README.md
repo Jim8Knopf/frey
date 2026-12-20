@@ -239,7 +239,26 @@ frey-transcode status           # candidates, and what they would become
 frey-transcode run --dry-run    # decide everything, change nothing
 frey-transcode run              # convert up to max_per_run (default 1)
 frey-transcode run --only 1978  # convert one named title first
+frey-transcode run --force --only 1978   # re-convert one of our own outputs
 ```
+
+**CRF alone does not fix the bandwidth half of the problem, and that cost a
+four-hour encode to learn.** A file is a candidate either for its codec or for
+having a bitrate above what the AP carries — and a pure CRF encode makes no
+promise at all about bitrate. LOTR 1978 came out of CRF 20 at **15.1 Mbps**
+against an estimate of 4.5, because 1978 hand-drawn animation is full of film
+grain and grain is the most expensive thing there is at a fixed quality
+target. The codec was fixed; the bandwidth problem sat exactly where it
+started, one notch under the threshold that had selected the file.
+
+So `max_output_mbps` (6) is applied as VBV, `-maxrate` with a two-second
+`-bufsize`. CRF still drives quality and still produces a small file for
+content that deserves one; the cap only binds where CRF would have overshot
+the link. And because a converted file is never re-converted automatically —
+that is what prevents an encode loop — one that *misses* the target must not
+become invisible: `status` lists them under "already converted, and STILL
+over", `frey_transcode_over_budget` counts them, and `--force` is how a human
+re-encodes one.
 
 **Name the title you are waiting for.** The scan returns the library in
 `os.walk` order and `max_per_run` is 1, so a bare `run` converts whichever
