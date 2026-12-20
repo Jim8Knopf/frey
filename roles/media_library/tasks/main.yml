@@ -33,6 +33,12 @@
     - media_library
     - media_config
 
+# `transcode` is in this list because the transcode environment file renders
+# media_secrets.radarr. Without it, `--tags transcode` skipped this include,
+# media_secrets was undefined, the `| default('')` in transcode.env.j2 turned
+# that into an EMPTY key, and the template happily overwrote a good file with
+# `FREY_RADARR_API_KEY=` -- reported as 0 failures and 1 changed. Done on
+# 2026-12-21 while deploying exactly that narrow tag.
 - name: Resolve media secrets
   ansible.builtin.include_tasks:
     file: secrets.yml
@@ -41,10 +47,12 @@
         - media
         - media_library
         - media_config
+        - transcode
   tags:
     - media
     - media_library
     - media_config
+    - transcode
 
 - name: Ensure media group exists
   ansible.builtin.group:

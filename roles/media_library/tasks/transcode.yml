@@ -30,6 +30,13 @@
 
 # Radarr's key, so the unmonitor step can run. 0600 and root-owned: it is the
 # same key that can drive every Radarr endpoint.
+#
+# The length check is the guard, not a nicety. A tag selection that skips
+# `Resolve media secrets` leaves media_secrets undefined, which renders as an
+# empty key and silently replaces a working file -- a 1-changed, 0-failed
+# deploy that disarms the Radarr bookkeeping. The include above now carries
+# the `transcode` tag so that cannot happen for this tag, and this refuses to
+# write an empty key for any tag selection anybody invents later.
 - name: Install the transcode environment file
   ansible.builtin.template:
     src: transcode.env.j2
@@ -38,7 +45,20 @@
     group: root
     mode: "0600"
   no_log: true
-  when: media_library.transcode.enabled | bool
+  when:
+    - media_library.transcode.enabled | bool
+    - media_secrets.radarr | default('') | length > 0
+  tags: [media, media_library, transcode]
+
+- name: Warn when the transcode environment file could not be rendered
+  ansible.builtin.debug:
+    msg: >-
+      No Radarr API key resolved, so {{ media_library.transcode.env_file }}
+      was left as it is. frey-transcode will refuse to convert anything until
+      a run that resolves media_secrets has written it.
+  when:
+    - media_library.transcode.enabled | bool
+    - media_secrets.radarr | default('') | length == 0
   tags: [media, media_library, transcode]
 
 - name: Install the transcode tool
