@@ -452,6 +452,56 @@ class TranscodeTest(unittest.TestCase):
         self.assertEqual(len(self.encodes()), 1)
         self.assertIn("max_per_run", out)
 
+    # -- --only ----------------------------------------------------------
+    #
+    # These two are a pair on purpose. The scan returns the library in
+    # os.walk order, so without the filter exactly one of the two films is
+    # converted and WHICH one is whatever readdir happened to give. Asserting
+    # both directions means an ignored --only has to fail one of them.
+
+    def test_only_converts_the_named_film_and_not_the_first_one_scanned(self):
+        a = self.add_film("Early.mkv", bitrate=20_000_000)
+        b = self.add_film("Wanted 1978.mkv", bitrate=20_000_000, vcodec="vc1")
+        self.write_scenario([a, b])
+        self.run_tool("run", "--only", "1978")
+        encoded = [c["ffmpeg"] for c in self.encodes()]
+        self.assertEqual(len(encoded), 1)
+        self.assertIn("Wanted 1978.mkv", encoded[0])
+        self.assertEqual(a[0].stat().st_size, 50 * 1024 * 1024,
+                         "converted a film nobody asked for")
+
+    def test_only_converts_the_other_film_when_that_is_the_one_named(self):
+        a = self.add_film("Early.mkv", bitrate=20_000_000)
+        b = self.add_film("Wanted 1978.mkv", bitrate=20_000_000, vcodec="vc1")
+        self.write_scenario([a, b])
+        self.run_tool("run", "--only", "Early")
+        encoded = [c["ffmpeg"] for c in self.encodes()]
+        self.assertEqual(len(encoded), 1)
+        self.assertIn("Early.mkv", encoded[0])
+        self.assertEqual(b[0].stat().st_size, 50 * 1024 * 1024,
+                         "converted a film nobody asked for")
+
+    def test_only_matching_nothing_converts_nothing(self):
+        """A typo must not fall back to converting whatever was first. The
+        encode is hours long and deletes a 22 GB original at the end of it."""
+        film = self.add_film("Present.mkv", bitrate=20_000_000)
+        self.write_scenario([film])
+        result = self.run_tool("run", "--only", "not-in-the-library")
+        self.assertEqual(self.encodes(), [])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nothing matches", result.stdout)
+
+    def test_only_does_not_shrink_the_candidate_gauge(self):
+        """`frey_transcode_candidates` counts the backlog, not this run's
+        slice of it. Filtering the metric would report the library as clean
+        while files that cannot be streamed were still sitting there."""
+        a = self.add_film("One.mkv", bitrate=20_000_000)
+        b = self.add_film("Two.mkv", bitrate=20_000_000)
+        self.write_scenario([a, b])
+        self.run_tool("status", "--only", "One")
+        text = (self.metrics / "media_transcode.prom").read_text()
+        self.assertIn("frey_transcode_candidates 2", text)
+
     def test_metrics_are_written(self):
         film = self.add_film("Metric.mkv", bitrate=20_000_000)
         self.write_scenario([film])

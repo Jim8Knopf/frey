@@ -48,6 +48,19 @@
 #   frey-transcode status     list candidates and what they would become
 #   frey-transcode run        convert up to max_per_run, honouring the gates
 #   frey-transcode run --dry-run    decide everything, change nothing
+#   frey-transcode run --only "1978"    convert one named title first
+#
+# --only EXISTS BECAUSE THE SCAN ORDER IS NOT THE WATCHING ORDER
+#
+# find_candidates() returns the library in os.walk order and max_per_run is 1,
+# so a bare `run` converts whichever file the walk reached first. On
+# 2026-12-21 that was The Wild Robot, while the film somebody was actually
+# trying to watch -- LOTR 1978, the one VC-1 file in the library -- sat third
+# and would not have been reached for three runs and roughly eight hours of
+# encoding. Nothing was wrong with the tool; it was simply converting a
+# different film. --only narrows the scan to a title by substring and changes
+# nothing else: every gate, the Radarr bookkeeping, the verify and the swap
+# all still apply.
 # =============================================================================
 import argparse
 import json
@@ -233,6 +246,24 @@ def find_candidates():
                             "info": info, "reasons": reasons,
                             "stray": stray_markers(dirpath)})
     return out
+
+
+def select(candidates, only):
+    """Narrow a scan to the title somebody is waiting for.
+
+    Matching is a case-insensitive substring of the path below the media
+    directory, so `--only 1978`, `--only "lord of the rings"` and
+    `--only "Lord of the Rings (1978)"` all reach the same film.
+
+    This filters the WORK, never the metrics: `frey_transcode_candidates` has
+    to keep counting the whole backlog, or one narrowed run would publish
+    "nothing left to convert" while two files still could not be streamed.
+    """
+    if not only:
+        return candidates
+    needle = only.lower()
+    return [c for c in candidates
+            if needle in os.path.relpath(c["path"], MEDIA_DIR).lower()]
 
 
 # -----------------------------------------------------------------------------
@@ -605,8 +636,14 @@ def emit_metrics(candidates, results):
 # Entry points
 # -----------------------------------------------------------------------------
 
-def cmd_status():
-    candidates = find_candidates()
+def cmd_status(only=None):
+    scanned = find_candidates()
+    candidates = select(scanned, only)
+    if only and not candidates:
+        print("nothing below %s matches --only %r (%d candidate(s) in total)"
+              % ("/".join(CFG["roots"]), only, len(scanned)))
+        emit_metrics(scanned, [])
+        return 1
     if not candidates:
         print("no candidates: every file in %s streams as it is"
               % ", ".join(CFG["roots"]))
@@ -628,15 +665,21 @@ def cmd_status():
               % (len(candidates), total_now / 1e9, total_est / 1e9))
     blocked = gates(None)
     print("\ngates: %s" % ("clear" if not blocked else "; ".join(blocked)))
-    emit_metrics(candidates, [])
+    emit_metrics(scanned, [])
     return 0
 
 
-def cmd_run(dry_run):
-    candidates = find_candidates()
+def cmd_run(dry_run, only=None):
+    scanned = find_candidates()
+    candidates = select(scanned, only)
+    if only and not candidates:
+        log("nothing matches --only %r; refusing to convert something else"
+            % only)
+        emit_metrics(scanned, [])
+        return 1
     if not candidates:
         log("no candidates")
-        emit_metrics(candidates, [])
+        emit_metrics(scanned, [])
         return 0
     results = []
     done = 0
@@ -661,7 +704,7 @@ def cmd_run(dry_run):
                 saved = 0
             done += 1
         results.append({"path": c["path"], "result": result, "saved": saved})
-    emit_metrics(find_candidates() if not dry_run else candidates, results)
+    emit_metrics(find_candidates() if not dry_run else scanned, results)
     return 0 if all(r.get("result") in ("converted", "dry-run", "skipped")
                     for r in results) else 1
 
@@ -672,11 +715,15 @@ def main():
                     default="status")
     ap.add_argument("--dry-run", action="store_true",
                     help="decide everything, change nothing")
+    ap.add_argument("--only", metavar="TEXT", default=None,
+                    help="only consider candidates whose path contains TEXT, "
+                         "case-insensitively; everything else is left for a "
+                         "later run")
     args = ap.parse_args()
 
     os.makedirs(STATE_DIR, exist_ok=True)
     if args.action == "status":
-        return cmd_status()
+        return cmd_status(args.only)
 
     # One at a time, forever. Two encodes would both be inside the jellyfin
     # container's 2-core cap and would each take twice as long for no gain.
@@ -689,7 +736,7 @@ def main():
         log("another frey-transcode run holds the lock; nothing to do")
         return 0
     try:
-        return cmd_run(args.dry_run)
+        return cmd_run(args.dry_run, args.only)
     finally:
         lock.close()
 

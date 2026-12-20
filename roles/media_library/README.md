@@ -217,7 +217,19 @@ storage is a side effect: the NVMe is 23% used with 2.7 TB free.
 frey-transcode status           # candidates, and what they would become
 frey-transcode run --dry-run    # decide everything, change nothing
 frey-transcode run              # convert up to max_per_run (default 1)
+frey-transcode run --only 1978  # convert one named title first
 ```
+
+**Name the title you are waiting for.** The scan returns the library in
+`os.walk` order and `max_per_run` is 1, so a bare `run` converts whichever
+file the walk reached first — which on 2026-12-21 was *The Wild Robot*, while
+the film somebody was actually trying to watch sat third and would not have
+been reached for three runs and roughly eight hours of encoding. `--only`
+matches a case-insensitive substring of the path below `media/` and changes
+nothing else: every gate, the Radarr bookkeeping, the verify and the swap all
+still apply, and a `--only` that matches nothing **refuses** rather than
+falling back to whatever was first. It deliberately does not narrow
+`frey_transcode_candidates`, which has to keep counting the whole backlog.
 
 **It runs on the Pi, which is the slow option, because the network is
 slower.** Pulling 28 GB to a laptop over 35 Mbit/s costs ~1.8 h before any
