@@ -43,7 +43,11 @@ elif args[:4] == ['-g', 'SIGNAL,SECURITY,SSID', 'device', 'wifi']: print(os.envi
 elif args[:4] == ['-g', 'NAME', 'connection', 'show']: print(os.environ.get('PROFILES', ''))
 elif args[:4] == ['-g', 'connection.autoconnect', 'connection', 'show']: print(os.environ.get('AUTO', 'yes'))
 elif args[:4] == ['-g', 'connection.uuid', 'connection', 'show']: print(os.environ.get('UUID', '11111111-1111-1111-1111-111111111111'))
-elif args[:4] == ['-g', '802-11-wireless.ssid', 'connection', 'show']: print(os.environ.get('SSID', 'Current'))
+elif args[:4] == ['-g', '802-11-wireless.ssid', 'connection', 'show']:
+    # Per-profile SSIDs via SSIDMAP="profile=ssid;profile=ssid", so a test can
+    # describe several profiles at once; SSID stays the single-value default.
+    mapping = dict(e.split('=', 1) for e in os.environ.get('SSIDMAP', '').split(';') if '=' in e)
+    print(mapping.get(args[4], os.environ.get('SSID', 'Current')))
 elif args[:4] == ['-g', 'NAME,TIMESTAMP', 'connection', 'show']: pass
 elif args[:2] == ['connection', 'modify'] and os.environ.get('FAIL_MODIFY'): sys.exit(1)
 elif args[:2] == ['connection', 'up'] and os.environ.get('FAIL_UP'): sys.exit(1)
@@ -264,6 +268,47 @@ elif args[:2] == ['connection', 'up'] and os.environ.get('FAIL_UP'): sys.exit(1)
         self.assertGreaterEqual(options['failure_backoff_max_seconds'],
                                 options['failure_backoff_seconds'])
 
+
+    # -----------------------------------------------------------------
+    # Profiles the role did not create. `nmcli device wifi connect` makes a
+    # profile with autoconnect already on and a name matching none of the
+    # role's prefixes, which is the normal way to join somewhere new.
+    # -----------------------------------------------------------------
+    HANDMADE = dict(PROFILES='Cafe WiFi', SSIDMAP='Cafe WiFi=Cafe WiFi', AUTO='yes')
+
+    def test_a_handmade_profile_owns_its_ssid(self):
+        calls = self.run_script(SCAN='80:--:Cafe WiFi\n70:--:Other', **self.HANDMADE)
+        self.assertIn('ssid Other autoconnect no', calls)
+        # A second, opportunistic profile for a network that already has a
+        # working one means two profiles NetworkManager can disagree about.
+        self.assertNotIn('ssid Cafe WiFi', calls)
+
+    def test_without_the_autoconnect_test_a_handmade_profile_is_duplicated(self):
+        """Mutation check: matching on name prefix instead of on behaviour is
+        exactly what made stock-nmcli profiles invisible here."""
+        self.script.write_text(self.script.read_text().replace(
+            '= yes ]', '= __never__ ]'))
+        calls = self.run_script(SCAN='80:--:Cafe WiFi\n70:--:Other', **self.HANDMADE)
+        self.assertIn('ssid Cafe WiFi autoconnect no', calls)
+
+    def test_a_handmade_profile_is_not_stripped_of_autoconnect(self):
+        """Only the selector's own profiles have autoconnect disabled; doing it
+        to a hand-made one would silently stop it ever connecting again."""
+        calls = self.run_script(STATE='100 (connected)', PROFILE='Cafe WiFi', **self.HANDMADE)
+        self.assertNotIn('connection modify Cafe WiFi', calls)
+
+    def test_a_dead_handmade_network_is_abandoned_and_paused(self):
+        """It autoconnects, so disconnecting alone would have NetworkManager
+        reconnect it at once - the squat this window exists to end."""
+        self.run_script(STATE='100 (connected)', CONNECTIVITY='none',
+                        PROFILE='Cafe WiFi', **self.HANDMADE)
+        health = self.root / 'state/unusable'
+        health.write_text(health.read_text().split()[0] + ' 1\n')
+        calls = self.run_script(STATE='100 (connected)', CONNECTIVITY='none',
+                                PROFILE='Cafe WiFi', **self.HANDMADE)
+        uuid = '11111111-1111-1111-1111-111111111111'
+        self.assertIn(f'connection modify uuid {uuid} connection.autoconnect no', calls)
+        self.assertIn('connection down Cafe WiFi', calls)
 
 
 if __name__ == '__main__':

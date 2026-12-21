@@ -20,43 +20,58 @@ when a known-good recovery path exists.
 
 ## Joining a network on site
 
+Use the ordinary NetworkManager tools. There is no Frey-specific command for
+this on purpose:
+
 ```bash
-sudo frey-wifi join "Campground WiFi"      # prompts for the password
-sudo frey-wifi join "Cafe Free WiFi" --open
-sudo frey-wifi list                        # everything this Pi knows
-sudo frey-wifi forget "Campground WiFi"
-sudo frey-wifi export                      # vault snippet, passwords withheld
+sudo nmcli device wifi connect "Campground WiFi" password "secret" ifname wlan1
+sudo nmcli device wifi connect "Cafe Free WiFi" ifname wlan1   # open network
+sudo nmcli connection show                                      # what is remembered
+sudo nmcli connection delete "Campground WiFi"                  # forget it
 ```
 
-`join` connects now **and** remembers, so the next visit needs nothing. There
-are three kinds of uplink network and the difference matters:
+`nmcli device wifi connect` creates a profile with **autoconnect already on**,
+so it is a complete join-and-remember by itself, and the profile name matches
+none of the role's prefixes — which is what keeps it safe. The prune step
+deletes only `connection_prefix`-* profiles absent from `networks`, and
+autojoin disables autoconnect only on `autojoin_open.profile_prefix`-* ones.
+A profile named for its SSID is touched by neither.
 
-| Kind | Prefix | Autoconnect | Survives a rebuild |
-| --- | --- | --- | --- |
-| declared | `frey-uplink-*` | yes, by priority | yes — it is in the vault |
-| saved | `frey-saved-*` | yes, by priority | **no** — this Pi only |
-| open | `frey-open-*` | never, by design | no |
+Two things make that work rather than merely appear to:
 
-Saved networks use a third prefix because the other two each destroy such a
-network *silently*: a profile under `connection_prefix` is deleted by the
-prune step unless it is in `networks`, so the next deploy erases it, and one
-under `autojoin_open.profile_prefix` has its autoconnect disabled on every
-autojoin run, so it never comes up by itself again. Either way the network is
-just gone next time, with nothing logged.
+- `/etc/NetworkManager/conf.d/90-frey-uplink.conf` sets `wifi.powersave` and
+  `ipv4.route-metric` as **connection defaults matched on the uplink
+  interface**, so every profile on that radio inherits the settings this
+  adapter needs no matter which tool created it. Powersave matters most:
+  deep power save is the usual reason an rtw88 USB adapter stops answering
+  while still on the bus, and the AP radio cannot scan, so losing the uplink
+  adapter leaves the van unable to look for any network at all. Verify it on
+  a live association with `iw dev wlan1 get power_save` — **not** with
+  `nmcli connection show`, which keeps printing the profile's stored
+  `default`/`-1` because NetworkManager applies connection defaults at
+  activation without writing them into the profile.
+- autojoin decides which profiles are its business by **autoconnect, not by
+  name**. Were it matching prefixes, a profile made this way would be
+  invisible to it: the selector would build a second, opportunistic profile
+  for an SSID that already had a working one, and a dead one would never be
+  abandoned.
 
-Saved is therefore a staging area, not a destination. `frey-wifi export`
-prints the `vault_uplink_networks` snippet for everything saved; paste it in
-with `ansible-vault edit inventory/group_vars/all/secrets.yml`, deploy, then
-`frey-wifi forget` each one — a network must not be both declared and saved,
-or there are two profiles for it and the prune step owns only one.
+`ipv6.method` cannot be set as a connection default — NetworkManager accepts
+defaults only for properties whose unset state means "consult the
+configuration", and `ipv6.method` has a real default of `auto`. The role's own
+profiles set `ignore`; a hand-made one keeps `auto`. That is a consistency
+difference, not a fault: the AAAA trap behind `ignore` is handled a layer
+down, by `frey-media-dns` filtering AAAA for the container stack.
 
-`join` refuses FreyHub's own SSID, and refuses a network the vault already
-declares (pointing at `ansible-vault edit` instead, since a change here is
-reverted by the next deploy without a word). It also deletes the
-opportunistic `frey-open-*` profile for the same SSID and clears the
-selector's failure backoff, so a network joined on purpose is not then
-skipped for hours. A join that does not come up keeps the profile: a wrong
-password or an AP out of range still leaves something to retry.
+To make a network survive a rebuild it has to be **declared**, which means the
+vault — `nmcli` profiles live only on this Pi:
+
+```bash
+ansible-vault edit inventory/group_vars/all/secrets.yml   # add to vault_uplink_networks
+```
+
+Then delete the local profile, or there are two profiles for one network and
+the prune step owns only one.
 
 ## Why the uplink stops autoconnecting
 

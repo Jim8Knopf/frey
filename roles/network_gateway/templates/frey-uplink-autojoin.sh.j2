@@ -26,9 +26,7 @@ set -uo pipefail
 
 UPLINK="{{ network_gateway.upstream.interface }}"
 DOWNSTREAM="{{ network_gateway.downstream.interface }}"
-DECLARED_PREFIX="{{ network_gateway.upstream.connection_prefix }}"
 OPEN_PREFIX="{{ network_gateway.upstream.autojoin_open.profile_prefix }}"
-SAVED_PREFIX="{{ network_gateway.upstream.saved_prefix }}"
 MIN_SIGNAL="{{ network_gateway.upstream.autojoin_open.min_signal }}"
 MAX_PROFILES="{{ network_gateway.upstream.autojoin_open.max_profiles }}"
 FAIL_TTL="{{ network_gateway.upstream.autojoin_open.failure_backoff_seconds }}"
@@ -58,25 +56,24 @@ DENY_PATTERNS=(
 
 log() { logger -t frey-uplink-autojoin -- "$1"; echo "$1"; }
 
-# The three kinds of profile this script may touch. Anything else on the host
-# belongs to somebody else - FreyHub above all - and is never modified here.
+# Which profiles this script may act on, decided by BEHAVIOUR rather than by
+# name. Matching on a name prefix meant only profiles the role or the
+# selector created were recognised, so a network joined with plain
+# `nmcli device wifi connect` - the normal thing to do when parked somewhere
+# new - was invisible here: the selector would build a second,
+# opportunistic profile for an SSID that already had a working one, and a
+# dead one was never abandoned. Both are silent faults.
 #
-#   OPEN_PREFIX     opportunistic, autoconnect always disabled, selected here
-#   DECLARED_PREFIX from the vault, autoconnect handled by NetworkManager
-#   SAVED_PREFIX    joined on site by `frey-wifi join`, autoconnect enabled
-#
-# Saved profiles behave like declared ones: NetworkManager connects them on
-# its own, so they can go bad the same way and need the same recovery. Left
-# out of these tests a dead saved network is never abandoned, which is the
-# exact squat the unusable_grace_seconds window exists to end.
-is_managed_profile() {
-  [[ "$1" == "${OPEN_PREFIX}-"* || "$1" == "${DECLARED_PREFIX}-"* || "$1" == "${SAVED_PREFIX}-"* ]]
+# FreyHub is never a candidate regardless: its SSID is refused outright by
+# is_denied, and nothing below looks at any interface but the uplink.
+profile_autoconnects() {
+  [ "$(nmcli -g connection.autoconnect connection show "$1" 2>/dev/null)" = yes ]
 }
 
-# Profiles NetworkManager will reconnect by itself, and which therefore have
-# to have autoconnect paused rather than merely being disconnected.
-is_autoconnecting_profile() {
-  [[ "$1" == "${DECLARED_PREFIX}-"* || "$1" == "${SAVED_PREFIX}-"* ]]
+# Ours to cycle: the selector made it, or NetworkManager brings it up by
+# itself - which includes every hand-made profile.
+is_managed_profile() {
+  [[ "$1" == "${OPEN_PREFIX}-"* ]] || profile_autoconnects "$1"
 }
 
 # nmcli --terse escapes a literal colon inside a value as '\:'. Asking for SSID
@@ -220,7 +217,7 @@ if [ -n "${state_num}" ] && [ "${state_num}" -ge 40 ] && [ "${state_num}" -le 10
       if [ "${old_key}" != "${key}" ] || ! [[ "${since}" =~ ^[0-9]+$ ]] || [ "${since}" -gt "${now}" ]; then
         printf '%s %s\n' "${key}" "${now}" > "${health_file}"
       elif [ -n "${ssid}" ] && [ $((now - since)) -ge "${UNUSABLE_GRACE}" ]; then
-        if is_autoconnecting_profile "${profile}"; then
+        if profile_autoconnects "${profile}"; then
           uuid="$(nmcli -g connection.uuid connection show "${profile}" 2>/dev/null || true)"
           auto="$(nmcli -g connection.autoconnect connection show "${profile}" 2>/dev/null || true)"
           if [[ ! "${uuid}" =~ ^[0-9a-fA-F-]{36}$ ]] || [ "${auto}" != yes ]; then
@@ -268,13 +265,16 @@ fi
 
 # Declared profiles are NetworkManager's job, not ours. Collect their SSIDs so
 # a vault network is never shadowed by an opportunistic profile for it.
-# Matched on the prefix rather than with `grep -F "${DECLARED_PREFIX}"`, which
-# matched the prefix ANYWHERE in a profile name and so counted unrelated
-# connections as declared.
+# Any profile NetworkManager brings up by itself already owns its SSID, so
+# the selector must not build a second profile for it. Tested by autoconnect
+# rather than by name - the old grep for the declared prefix both matched
+# the prefix ANYWHERE in a name and missed every profile made with the stock
+# nmcli tools, which are now first-class here.
 declared_ssids=()
 while IFS= read -r name; do
   [ -n "${name}" ] || continue
-  is_autoconnecting_profile "${name}" || continue
+  [[ "${name}" == "${OPEN_PREFIX}-"* ]] && continue
+  profile_autoconnects "${name}" || continue
   ssid="$(nmcli -g 802-11-wireless.ssid connection show "${name}" 2>/dev/null || true)"
   [ -n "${ssid}" ] && declared_ssids+=("${ssid}")
 done < <(nmcli -g NAME connection show 2>/dev/null)
