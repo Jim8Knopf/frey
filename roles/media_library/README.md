@@ -271,10 +271,15 @@ still apply, and a `--only` that matches nothing **refuses** rather than
 falling back to whatever was first. It deliberately does not narrow
 `frey_transcode_candidates`, which has to keep counting the whole backlog.
 
-**Expect 0.6–0.8x realtime, so budget hours and walk away.** A VC-1 source is
-the slow end of that: 0.67x measured on 2026-12-21, because the software VC-1
-decode is paid on top of the x264 encode, against 0.829x measured for an
-H.264 source. The encoder sat at **199% of one core against the container's
+**Expect ~0.55–0.67x realtime, so budget hours and walk away.** Measured
+2026-12-21 on the same film, twice: 0.55x converting the 22.3 GB VC-1 source
+(245 min), and 0.66x re-encoding the result under the VBV cap (203 min). The
+software VC-1 decode and the cap's rate control each cost about the same
+amount, which is why neither pass beat the 0.829x the defaults record for a
+plain H.264 source. **Do not read an early sample as the rate** — the first
+two minutes of the capped pass measured 0.33x and implied a 6.8 hour job
+against a 6 hour unit timeout; over the whole film it was 0.66x and finished
+comfortably. The encoder sat at **199% of one core against the container's
 `cpu.max` of 2.0**, so the cgroup bounds it, not `threads` — there is no speed
 to be found in that setting, and a 133-minute film is therefore a three-hour
 job. Measure with the encoder's own read position
@@ -286,6 +291,21 @@ slower.** Pulling 28 GB to a laptop over 35 Mbit/s costs ~1.8 h before any
 encoding starts and the result has to come back; the Pi reads and writes the
 same NVMe at GB/s. Even at 0.8x realtime it wins end to end, and it needs
 nobody present.
+
+**Jellyfin picks the new file up by itself; no library scan is needed.** The
+Movies library has `EnableRealtimeMonitor`, and the swap is two renames in a
+watched directory, so Jellyfin's `LibraryMonitor` sees it. Measured 55 seconds
+after the swap on 2026-12-21:
+
+```
+LibraryMonitor: "The Lord of the Rings" (".../The Lord of the Rings 1978 ...") will be refreshed
+MovieMetadataService: File changed, pruning extracted data: ".../The Lord of the Rings 1978 ..."
+```
+
+That second line is the one that matters: Jellyfin caches `MediaStreams` and
+decides whether to transcode from the *cached* codec, so without a re-probe it
+would have gone on believing the file was VC-1 and planning a transcode for a
+file that no longer needs one.
 
 **It runs ffmpeg inside the jellyfin container**, which is the important
 safety property: that container is capped at 2.0 of the 4 cores, so a

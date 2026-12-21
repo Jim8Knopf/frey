@@ -411,6 +411,26 @@ were waiting for the first live run, and none of them is visible from
   guard. **Any template rendering a secret behind `| default('')` can do
   this**; the task now refuses to write an empty value at all.
 
+And a fourth, found only by letting the conversion finish: **CRF promises
+nothing about bitrate.** Half the candidate rule is "this bitrate is above
+what the AP carries", and a 245-minute CRF 20 encode of LOTR 1978 produced
+**15.1 Mbps** against a 4.5 Mbps estimate — fixing the codec and leaving the
+bandwidth problem one notch under the threshold that had selected the file.
+1978 hand-drawn animation is full of grain, and grain is the most expensive
+thing there is at a fixed quality target. `max_output_mbps` now applies VBV,
+and because a converted file is never re-converted automatically, one that
+*misses* the target is reported (`status`, `frey_transcode_over_budget`)
+rather than silently dropped from the scan. Calibrate against what actually
+plays here: 3.2 Mbps (Fellowship) to 8.2 Mbps (Rings of Power) are watched
+through without complaint, so the re-encode targeted that band and landed at
+6.7 Mbps.
+
+**Jellyfin picks the new file up on its own** — `EnableRealtimeMonitor` plus
+two renames in a watched directory gave a refresh 55 s after the swap, with
+`MovieMetadataService: File changed, pruning extracted data`. That re-probe is
+load-bearing: Jellyfin decides whether to transcode from its *cached*
+`MediaStreams`, so without it the server keeps believing the file is VC-1.
+
 ### Monitoring
 
 Four independently switchable layers: metrics (Prometheus, node-exporter,
