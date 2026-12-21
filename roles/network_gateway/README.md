@@ -18,6 +18,46 @@ to convert it to an AP. AP changes arm a rollback timer until the run commits.
 Only override `network_gateway.safety.allow_reconfigure_control_interface`
 when a known-good recovery path exists.
 
+## Joining a network on site
+
+```bash
+sudo frey-wifi join "Campground WiFi"      # prompts for the password
+sudo frey-wifi join "Cafe Free WiFi" --open
+sudo frey-wifi list                        # everything this Pi knows
+sudo frey-wifi forget "Campground WiFi"
+sudo frey-wifi export                      # vault snippet, passwords withheld
+```
+
+`join` connects now **and** remembers, so the next visit needs nothing. There
+are three kinds of uplink network and the difference matters:
+
+| Kind | Prefix | Autoconnect | Survives a rebuild |
+| --- | --- | --- | --- |
+| declared | `frey-uplink-*` | yes, by priority | yes — it is in the vault |
+| saved | `frey-saved-*` | yes, by priority | **no** — this Pi only |
+| open | `frey-open-*` | never, by design | no |
+
+Saved networks use a third prefix because the other two each destroy such a
+network *silently*: a profile under `connection_prefix` is deleted by the
+prune step unless it is in `networks`, so the next deploy erases it, and one
+under `autojoin_open.profile_prefix` has its autoconnect disabled on every
+autojoin run, so it never comes up by itself again. Either way the network is
+just gone next time, with nothing logged.
+
+Saved is therefore a staging area, not a destination. `frey-wifi export`
+prints the `vault_uplink_networks` snippet for everything saved; paste it in
+with `ansible-vault edit inventory/group_vars/all/secrets.yml`, deploy, then
+`frey-wifi forget` each one — a network must not be both declared and saved,
+or there are two profiles for it and the prune step owns only one.
+
+`join` refuses FreyHub's own SSID, and refuses a network the vault already
+declares (pointing at `ansible-vault edit` instead, since a change here is
+reverted by the next deploy without a word). It also deletes the
+opportunistic `frey-open-*` profile for the same SSID and clears the
+selector's failure backoff, so a network joined on purpose is not then
+skipped for hours. A join that does not come up keeps the profile: a wrong
+password or an AP out of range still leaves something to retry.
+
 ## Why the uplink stops autoconnecting
 
 Every long uplink outage so far has been the selector choosing badly and then
