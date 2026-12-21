@@ -34,6 +34,35 @@
 # NOTE: there is deliberately NO assert that an uplink SSID is set. Having no
 # public network to join is a normal operating state for a van, not an error.
 
+- name: Validate open Wi-Fi autojoin tuning
+  ansible.builtin.assert:
+    that:
+      - >-
+        network_gateway.upstream.autojoin_open.failure_backoff_seconds | int
+        > network_gateway.upstream.autojoin_open.interval_seconds | int
+      - >-
+        network_gateway.upstream.autojoin_open.failure_backoff_max_seconds | int
+        >= network_gateway.upstream.autojoin_open.failure_backoff_seconds | int
+    fail_msg: >-
+      autojoin_open.failure_backoff_seconds
+      ({{ network_gateway.upstream.autojoin_open.failure_backoff_seconds }})
+      must be GREATER than interval_seconds
+      ({{ network_gateway.upstream.autojoin_open.interval_seconds }}), and
+      failure_backoff_max_seconds
+      ({{ network_gateway.upstream.autojoin_open.failure_backoff_max_seconds }})
+      must not be below it. A backoff no longer than the timer interval
+      expires exactly as the next run begins, so it suppresses nothing and
+      the same dead AP is re-attempted every run - 230 attempts against one
+      dead vehicle AP over 15h15m, with the radio unable to reach anything
+      else meanwhile.
+    success_msg: >-
+      autojoin backoff {{ network_gateway.upstream.autojoin_open.failure_backoff_seconds }}s
+      exceeds the {{ network_gateway.upstream.autojoin_open.interval_seconds }}s interval
+  when:
+    - network_gateway.upstream.enabled | bool
+    - network_gateway.upstream.autojoin_open.enabled | bool
+  tags: [network, gateway, uplink, wifi_recovery]
+
 # ---------------------------------------------------------------------
 # Work out which interface the live SSH session is actually riding.
 #
