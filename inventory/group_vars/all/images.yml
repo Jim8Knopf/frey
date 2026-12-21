@@ -56,10 +56,7 @@ media_versions:
   # which are discontinued.
   seerr: "v3.5.2"
   audiobookrequest: "2.0.3"
-  # Held at 1.2.13: this image is built, not pulled, and the Dockerfile patches
-  # upstream's Next.js bundle by hashed chunk name. Those hashes change every
-  # release, so a bump fails the image build until the patch is re-derived.
-  readmeabook: "1.2.13"
+  readmeabook: "1.4.0"
   maintainerr: "3.34.0"
   jellystat: "1.1.12"
   # PostgreSQL major upgrades are NOT automatic - a new major refuses to start
