@@ -229,7 +229,7 @@ media_library:
       # months", and so on. A 4TB disk shared with Immich fills up quietly
       # otherwise.
       enabled: "{{ media_enable.maintainerr | bool }}"
-      image: ghcr.io/jorenn92/maintainerr:{{ media_versions.maintainerr }}
+      image: ghcr.io/maintainerr/maintainerr:{{ media_versions.maintainerr }}
       container_name: maintainerr
       hostname: maintainerr
       port: 6246
