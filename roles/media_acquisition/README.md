@@ -998,6 +998,76 @@ have failed inside six hours, which points at the venue rather than at Riseup.
 Note that the metric is only 1 when the van has internet, so a Pi parked
 off-grid never raises either.
 
+### An exit that carries everything except the one host you need
+
+There is a third shape, one layer out again from the dead exit above, and
+**nothing in this role can detect it**. The tunnel is genuinely healthy — it
+carries `1.1.1.1:443`, `8.8.8.8:443`, ordinary HTTPS and even a Cloudflare
+challenge — while packets to **one destination** are dropped on the floor.
+
+Measured 2026-12-21 on endpoint `89.187.173.174:80`:
+
+| From | To | Result |
+| --- | --- | --- |
+| inside the tunnel | `example.com` | 200 in 1.65 s |
+| inside the tunnel | `1337x.to` (Byparr challenge) | solved, 130 s |
+| inside the tunnel | `176.97.124.219` (AudioBookBay) | **nothing** — no TCP on 80 or 443, no ICMP, `connect=0.000000` |
+| the Pi itself, outside the tunnel | `https://audiobookbay.lu/` | **HTTP 200 in 0.82 s** |
+
+That last row is the whole diagnosis: the site is up, and one hop outside the
+tunnel it answers immediately. The exit blackholes it.
+
+Every probe in this file said `healthy`, `verdict: ok`, `failing streak 0`
+throughout, and the entire audiobook pipeline had been dead for a fortnight
+behind that verdict. AudioBookBay is not quite the only audiobook indexer, but
+it is effectively the whole supply: of the 76 grabs ReadMeABook has ever
+recorded, **72 came from AudioBookBay**, three from 1337x, one from Knaben and
+none from the other four. So losing it loses essentially everything, and the
+three indexers that answer promptly answer with nothing. Worse, each
+hanging search is recorded by Prowlarr as an indexer failure, and Prowlarr
+stamps `disabledTill` at failure + 24 h on **every** retry, so the ban never
+expires while anything keeps asking. See "the backfill never searches a banned
+indexer" above for the same mechanism from the other end.
+
+**The decisive test is the pair, never one half of it.** Unreachable from
+inside the tunnel proves nothing on its own — the site may simply be down.
+Reachable from the Pi and unreachable from the tunnel is the only evidence
+that the exit is at fault:
+
+```bash
+# inside the tunnel (jackett shares gluetun's namespace, and has curl)
+docker exec jackett curl -s -o /dev/null -m 30 \
+  -w 'tunnel connect=%{time_connect} http=%{http_code}\n' https://audiobookbay.lu/
+# the Pi itself, one hop outside it
+curl -s -o /dev/null -m 30 \
+  -w 'host   connect=%{time_connect} http=%{http_code}\n' https://audiobookbay.lu/
+```
+
+`connect=0.000000` from the tunnel and a `200` from the host is this fault.
+Note that ICMP settles nothing either way: `176.97.124.219` drops ping from
+both sides, so a lost ping is not evidence and `nc -z` is no better.
+
+**The way out is `rotate`.** `rotate()` has always existed but only main()
+could reach it, behind `tunnel_is_failing()` — so an endpoint Gluetun calls
+healthy could never be left, however badly it behaved. The verb closes that:
+
+```bash
+sudo frey-riseup-renew rotate     # -> rotated | offline | incomplete | busy
+```
+
+It penalises the endpoint in use, rewrites the profile onto the next
+`(gateway, port)` and rebuilds the tunnel and its clients — the same work the
+automatic path does, on demand. It deliberately **ignores `ROTATE_COOLDOWN`**:
+that cooldown exists to stop the automatic path storming the menu, and a
+person naming this verb knows something no probe here can see. It still
+refuses off-grid, still refuses an expiring certificate, and still takes the
+lock, because two concurrent rebuilds is the one thing the lock prevents.
+
+Re-run the probe pair above after it reports `rotated`. If several exits in a
+row blackhole the same host, the destination is blocking the provider's whole
+range rather than one gateway misbehaving, and no amount of rotating fixes
+that — that is the point to reach for a different indexer.
+
 ### Making sure what was requested actually arrives
 
 **No *arr ever searches its own back catalogue.** The only recurring
