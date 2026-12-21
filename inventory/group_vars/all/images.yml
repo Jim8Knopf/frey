@@ -1,6 +1,25 @@
 ---
+# HELD at v3.4.1. Upstream is v4.0.0, and it is a migration, not a bump: it
+# carries a published migration guide (https://immich.app/blog/v4-migration) and
+# moves the database off the pinned `postgres:14-vectorchord...` digest in
+# roles/immich/defaults/main.yml onto pg19. Both pins have to move together, and
+# the Postgres one is a cluster migration a rollback cannot undo. Do it
+# deliberately, not in a sweep of tag bumps.
 immich_version: "v3.4.1"
+# HELD at 2.12.1. Upstream is 3.0.1 - same engine underneath, but 3.x reworks
+# the client, and roles/silverbullet/templates/docker-compose.yml.j2 carries a
+# router that bypasses forward auth for exactly two upstream client paths
+# (`/service_worker.js` and `/.client/`). If 3.x renames or moves either, those
+# assets start going through Authelia and the editor breaks in a way that reads
+# as an auth fault. Confirm both paths against the 3.x docs before moving this.
+# 3.0 also requires `.plug.js` files to live under `Library/`; Frey ships none,
+# so that part costs nothing.
 silverbullet_version: "2.12.1"
+# The three local_ai_* pins below are deliberately NOT updated. The module is on
+# its way out (the local_ai retirement on fix/media-playback-headroom), and
+# bumping tags for containers scheduled to stop existing buys nothing. For the
+# record, when this was last checked on 2026-12-22 upstream had moved to
+# open-webui v0.14.3 and hermes-agent v1.0.8.
 # b12019, published 2026-10-31, is the first pin verified against the served
 # model: it maps architecture "qwen35" and the "qwen3vl_merger" projector that
 # Qwen3.5's mmproj declares. Check both before moving this tag.
@@ -28,30 +47,61 @@ local_ai_openwebui_version: "v0.13.3"
 # Confirm ARM64 support and review migration notes before upgrading.
 
 # Core services
-traefik_version: "v3.7.16"
-dashy_version: "4.7.0"
+# v3.8.3, from v3.7.16. v3.8.0 fixes three security advisories, which is the
+# reason to move. Its migration guide lists only Kubernetes, Gateway API and CRD
+# changes - nothing touching the Docker and file providers, the only two Frey
+# uses.
+traefik_version: "v3.8.3"
+dashy_version: "4.10.0"
 
 identity_versions:
   authelia: "4.39.28"
-  lldap: "2026-09-22-alpine"
+  # 2026-12-05-alpine is the build of the v0.6.4 release, which upstream calls a
+  # security release and recommends upgrading to urgently. Staying on the date
+  # tag keeps the channel this pin has always tracked.
+  #
+  # One change to watch on the first deploy: v0.6.4 binds HTTP and LDAP to `::`
+  # by default rather than to an IPv4 address. Authelia reaches LLDAP by
+  # container name on the identity network, so this should be transparent - but
+  # a failure here takes down every forward_auth and oidc service at once. Run
+  # scripts/identity-check.sh straight after deploying.
+  lldap: "2026-12-05-alpine"
 
 media_versions:
 
   # --- Library (works with no internet) --------------------------------------
   # Jellyfin 12.x. Upgrading from 10.x is a ONE-WAY database migration and
   # plugins must be uninstalled first - see roles/media_library/README.md.
-  jellyfin: "12.3ubu2604-ls56"
-  navidrome: "0.64.2"
-  audiobookshelf: "2.37.2"
+  jellyfin: "12.4ubu2604-ls59"
+  navidrome: "0.65.0"
+  # 3.0.0, from 2.37.2. A major: new React web client, and the legacy per-user
+  # API token is removed. Frey is unaffected by that removal - the role already
+  # authenticates with the modern `user.accessToken` from /login and mints the
+  # ReadMeABook key through POST /api/api-keys. ROUTER_BASE_PATH still defaults
+  # to /audiobookshelf, so the proxy labels and the OIDC callback are unchanged.
+  # The database migrates forward on first start and does not migrate back.
+  audiobookshelf: "3.0.0"
   # Seerr: the maintained continuation of Overseerr and Jellyseerr, both of
   # which are discontinued.
-  seerr: "v3.5.1"
-  audiobookrequest: "1.11.0"
+  seerr: "v3.5.2"
+  # 2.0.3, from 1.11.0. The 2.0 breaking changes are all in its own HTTP API -
+  # "downloaded" became "fulfilled" in request filters and notification events.
+  # Nothing in Frey calls that API; the role runs the container and attaches
+  # Traefik labels. An external script of yours that polls it would need the
+  # new names.
+  audiobookrequest: "2.0.3"
+  # HELD at 1.2.13 though upstream is 1.4.0, because this image is not pulled,
+  # it is built: roles/media_library/templates/readmeabook.Dockerfile.j2 patches
+  # upstream's Next.js server bundle and then `node --check`s four chunk files by
+  # their exact hashed names. Those hashes change on every upstream build, so
+  # bumping this tag fails the image build until the patch and all four filenames
+  # are re-derived against the new release.
   readmeabook: "1.2.13"
-  # Held at 2.19.0 deliberately: the project's latest GitHub release is
-  # v3.31.0 but no matching container image is published, so the newer tag
-  # cannot be pulled. scripts/media-check-updates.sh will keep reporting this
-  # until upstream publishes one.
+  # Held at 2.19.0 deliberately: the project tags GitHub releases that it never
+  # publishes an image for. Re-checked 2026-12-22 - the latest release is now
+  # v3.34.0, and ghcr.io/jorenn92/maintainerr still has nothing above 2.19.0, so
+  # the newer tag cannot be pulled. scripts/media-check-updates.sh will keep
+  # reporting this until upstream publishes one.
   maintainerr: "2.19.0"
   jellystat: "1.1.12"
   # PostgreSQL major upgrades are NOT automatic - a new major refuses to start
@@ -60,42 +110,59 @@ media_versions:
 
   # --- Acquisition (needs an uplink) -----------------------------------------
   # linuxserver images use `version-<upstream version>` tags.
-  prowlarr: "version-2.7.0.5723"
-  jackett: "0.24.3014"
+  # Prowlarr 3.0 and Radarr 7.0 are both majors, and both are the ordinary
+  # Servarr cadence rather than a reconfiguration: the headline change in each
+  # is .NET 10, and the v3/v1 API surfaces the backfill, gate and codec-policy
+  # tasks call are unchanged. What they do carry is the usual one-way database
+  # migration - once either starts, its database cannot be opened by the
+  # previous image again, so the tag above is not a rollback, a backup is.
+  prowlarr: "version-3.0.2.5780"
+  jackett: "0.24.3073"
   sonarr: "version-4.0.20.3014"
-  radarr: "version-6.4.4.10685"
+  radarr: "version-7.0.3.10918"
   lidarr: "version-3.1.6.5079"
   slskd: "0.26.2"
   soularr: "v1.2.3"
   bazarr: "version-v1.6.2"
   qbittorrent: "version-5.3.0_v2.1.2"
   # Chaptarr: successor to Readarr, which was retired in June 2025.
-  chaptarr: "0.9.965"
+  chaptarr: "0.9.1002"
   # Byparr: replaces FlareSolverr, archived upstream and no longer able to
   # clear current Cloudflare challenges.
-  byparr: "3.0.4"
+  byparr: "3.1.1"
   # dnsmasq, used as the acquisition stack's own resolver. It exists to strip
   # AAAA records: the van's uplink has no working IPv6, but campground
   # resolvers hand out AAAA for Cloudflare-fronted trackers anyway, and the
   # *arrs then fail every search. See roles/media_acquisition/README.md.
   dnsmasq: "2.93"
+  # HELD at 8.8.0. v9.0 turns the Docker image into a long-running server with
+  # an HTTP API and its own scheduler, instead of a container that runs one sync
+  # and exits - which is how roles/media_acquisition runs it. Moving to 9.x is a
+  # role change, not a tag change.
   recyclarr: "8.8.0"
-  cleanuparr: "2.10.12"
-  unpackerr: "1.0.0"
+  cleanuparr: "2.11.3"
+  unpackerr: "1.1.1"
   # Gluetun, used only when media_vpn.enabled is true.
   gluetun: "v3.41.3"
 
 monitoring_versions:
   dockge: "1.5.0"
-  prometheus: "v3.15.1"
-  alertmanager: "v0.34.1"
-  node_exporter: "v1.12.1"
-  blackbox_exporter: "v0.29.1"
+  prometheus: "v3.17.0"
+  alertmanager: "v0.35.1"
+  node_exporter: "v1.13.1"
+  blackbox_exporter: "v0.30.0"
+  # Held at v0.55.1: google/cadvisor tags releases up to v0.61.1 on GitHub, but
+  # gcr.io/cadvisor/cadvisor publishes nothing newer than v0.55.1, so there is
+  # no image to move to. Re-checked 2026-12-22.
   cadvisor: "v0.55.1"
-  grafana: "13.2.4"
-  loki: "3.7.9"
-  alloy: "v1.21.2"
+  grafana: "13.4.0"
+  loki: "3.7.11"
+  alloy: "v1.23.0"
   # Base image for the notification relay in roles/monitoring/files/.
   # The relay is Python standard library only - no pip, no requirements file,
   # nothing to resolve at build time, so this never needs to be online.
-  relay_base: "3.14.10-alpine3.24"
+  #
+  # Kept on the 3.14 / alpine3.24 line on purpose. 3.15 is out, but the relay is
+  # the one component that must still work when nothing else does, and a patch
+  # release is the whole of what it needs from an upgrade.
+  relay_base: "3.14.11-alpine3.24"
