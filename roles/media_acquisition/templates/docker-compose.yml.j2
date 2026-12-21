@@ -333,6 +333,7 @@ services:
     networks:
       - {{ frey.proxy_network }}
       - {{ media.network.name }}
+{{ stack_dns() }}
 {{ proxy_labels('bazarr', svc.bazarr.port) }}
     mem_limit: {{ svc.bazarr.mem_limit }}
     pids_limit: 512
@@ -421,7 +422,44 @@ services:
       # Gluetun's own DNS-over-TLS, so lookups do not leak to the venue's
       # resolver. It does not affect FreyHub clients - only this namespace.
       - DOT=on
-      - HEALTH_VPN_DURATION_INITIAL=30s
+      # MORE THAN ONE UPSTREAM, because one is a single point of failure on a
+      # link like this one. Gluetun defaults to cloudflare alone, and measured
+      # 2026-12-07 that lost 7 of 20 uncached lookups inside the tunnel - a
+      # 35% failure rate, with the journal full of
+      # "renewing dead connection: running TLS handshake with 1.1.1.1:853 ...
+      # read: connection reset by peer".
+      #
+      # A DoT handshake is the fragile part: it needs a TLS round trip over a
+      # tunnel whose RTT floor is ~900ms from here, and a reset means the
+      # lookup simply fails. An *arr search resolves five to seven indexer
+      # hostnames, so at 35% per lookup it is ~90% certain at least one fails
+      # -- and a failed lookup is a "failed indexer", which returns no
+      # results and earns an escalating ban. That is why searches were
+      # finding nothing while every indexer site answered fine from the host.
+      - DNS_UPSTREAM_RESOLVERS={{ media_acquisition.vpn.dns_upstreams }}
+      # HOW LONG A FAILING CHECK IS TOLERATED BEFORE THE TUNNEL IS REBUILT,
+      # and it is deliberately generous. Every rebuild flushes Gluetun's DNS
+      # cache and drops its upstream TLS connections, so the next lookups fail
+      # -- which is how a transient uplink blip turns into empty indexer
+      # searches and escalating bans.
+      #
+      # Measured 2026-12-07: the tunnel rebuilt three times in twelve minutes,
+      # every one of them `restarting VPN because it failed to pass the
+      # healthcheck`, not an OpenVPN disconnect. At 30s, a link that
+      # NetworkManager rated `full` for only 52 of 82 samples trips this
+      # constantly. 120s rides out a blip that the uplink recovers from on its
+      # own.
+      #
+      # Waiting longer is the SECURE direction, not a trade: while the tunnel
+      # is down the killswitch means traffic stops rather than leaks, so the
+      # only cost of tolerance is idle time. Nothing escapes the tunnel.
+      - HEALTH_VPN_DURATION_INITIAL={{ media_acquisition.vpn.health_initial_wait }}
+      # Back off further after each consecutive failure instead of hammering a
+      # rebuild every two minutes on a genuinely dead link.
+      - HEALTH_VPN_DURATION_ADDITION={{ media_acquisition.vpn.health_wait_addition }}
+      # And probe less often when healthy: at the 5s default a single dropped
+      # packet is a quarter of the evidence used to condemn the tunnel.
+      - HEALTH_SUCCESS_WAIT_DURATION={{ media_acquisition.vpn.health_success_interval }}
       # Health targets as IP literals, never hostnames. Gluetun's own
       # defaults here are cloudflare.com:443,github.com:443, which makes
       # the check that decides whether to REBUILD the tunnel depend on
@@ -507,6 +545,10 @@ services:
       - "{{ media.data_dir }}/slskd/complete:/downloads"
     networks:
       - {{ media.network.name }}
+    # No stack_dns(): soularr only ever talks to slskd and Lidarr by
+    # container name, which Docker's embedded resolver answers on its own.
+    # It also already has its own depends_on, and the macro emits a second
+    # one - a duplicate mapping key that fails compose validation.
       - {{ frey.proxy_network }}
     depends_on:
       slskd:
@@ -640,6 +682,7 @@ services:
     environment:
       - TZ={{ tz }}
       - LOG_LEVEL=info
+      - BLOCK_MEDIA={{ svc.byparr.block_media | default(true) | bool | lower }}
 {% if not (m.vpn.enabled | bool) %}
     networks:
       - {{ media.network.name }}
@@ -650,7 +693,12 @@ services:
       - "frey.module=media_acquisition"
     mem_limit: {{ svc.byparr.mem_limit }}
     cpus: "{{ svc.byparr.cpus }}"
-    pids_limit: 512
+{#
+  Byparr gets MORE pids than anything else here, not the stack default. A
+  browser engine is hundreds of threads and this cgroup was measured refusing
+  forks 138 times at 512; see the defaults for what that does to 1337x.
+#}
+    pids_limit: {{ svc.byparr.pids_limit | default(1024) }}
     # A browser engine needs more than the default 64MB of shared memory or
     # it crashes on heavier pages.
     shm_size: 256m
@@ -690,6 +738,7 @@ services:
       - "{{ appdata }}/recyclarr:/config"
     networks:
       - {{ media.network.name }}
+{{ stack_dns() }}
     labels:
       - "traefik.enable=false"
       - "frey.module=media_acquisition"
@@ -735,6 +784,7 @@ services:
     networks:
       - {{ frey.proxy_network }}
       - {{ media.network.name }}
+{{ stack_dns() }}
 {{ proxy_labels('cleanuparr', svc.cleanuparr.port) }}
     mem_limit: {{ svc.cleanuparr.mem_limit }}
     pids_limit: 256
@@ -774,6 +824,8 @@ services:
       - "{{ media.data_dir }}:/data"
     networks:
       - {{ media.network.name }}
+    # No stack_dns(): unpackerr extracts archives on local disk and
+    # resolves no external name.
     labels:
       - "traefik.enable=false"
       - "frey.module=media_acquisition"

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -119,9 +120,45 @@ def main():
     return 1 if failed else 0
 
 
+# -----------------------------------------------------------------------------
+# Statuses that mean "ask again in five minutes", not "this is broken"
+#
+# qBittorrent is reached through Traefik, and Traefik deletes a router whose
+# container is unhealthy. qBittorrent's labels live on Gluetun, so every brief
+# wobble of the tunnel's healthcheck removes this route entirely and the proxy
+# answers 404 - for a download client that is running perfectly, in a
+# namespace this script has no business knowing about.
+#
+# Measured 2026-12-08: this unit failed at 14:12, 14:17, 14:22, 14:27 and
+# 14:32 with `ERROR Audiobook import failed: HTTP Error 404: Not Found`, then
+# succeeded at 14:37 with nothing changed but Gluetun's health. Five failed
+# units and a `frey-audiobook-import.service` in red, for a transient. It also
+# buries a real 404 - a renamed endpoint after an image bump - in noise that
+# is normally meaningless, which is the worse cost.
+#
+# frey-media-gate already treats this exact case as "qBittorrent unreachable
+# (already down?)" and moves on; this matches it. 502 and 503 are the same
+# fault one layer in (the router survives, the backend does not answer), and
+# 401/403 are deliberately NOT here: a rejected credential is a real fault
+# that no amount of waiting repairs.
+TRANSIENT_STATUSES = (404, 502, 503, 504)
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except urllib.error.HTTPError as exc:
+        if exc.code in TRANSIENT_STATUSES:
+            logging.info("qBittorrent is not reachable through the proxy (HTTP %d); "
+                         "nothing imported this run", exc.code)
+            sys.exit(0)
+        logging.error("Audiobook import failed: %s", exc)
+        sys.exit(1)
+    except urllib.error.URLError as exc:
+        # No HTTP status at all: Traefik itself down, or mid-restart.
+        logging.info("qBittorrent is not reachable through the proxy (%s); "
+                     "nothing imported this run", exc.reason)
+        sys.exit(0)
     except (OSError, ValueError, KeyError) as exc:
         logging.error("Audiobook import failed: %s", exc)
         sys.exit(1)

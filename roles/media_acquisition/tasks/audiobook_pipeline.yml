@@ -1,0 +1,51 @@
+---
+# Exports what an audiobook request is stuck behind, so the next time one sits
+# unfulfilled for six weeks something says so. See the header of
+# templates/frey-audiobook-pipeline.py.j2 for the faults it was written from.
+- name: Install the audiobook pipeline collector
+  ansible.builtin.template:
+    src: frey-audiobook-pipeline.py.j2
+    dest: /usr/local/bin/frey-audiobook-pipeline
+    owner: root
+    group: root
+    mode: "0755"
+    validate: "python3 -c \"import ast,sys; ast.parse(open(sys.argv[1]).read())\" %s"
+  when: media_acquisition.audiobook_pipeline.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Install the audiobook pipeline collector units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - frey-audiobook-pipeline.service
+    - frey-audiobook-pipeline.timer
+  register: audiobook_pipeline_units
+  when: media_acquisition.audiobook_pipeline.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Reload systemd for the audiobook pipeline collector
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - media_acquisition.audiobook_pipeline.enabled | bool
+    - audiobook_pipeline_units is changed
+  tags: [media, media_acquisition]
+
+- name: Enable the audiobook pipeline collector timer
+  ansible.builtin.systemd_service:
+    name: frey-audiobook-pipeline.timer
+    enabled: true
+    state: started
+  when:
+    - media_acquisition.audiobook_pipeline.enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the audiobook pipeline collector when it is disabled
+  ansible.builtin.include_tasks: audiobook_pipeline_absent.yml
+  when: not (media_acquisition.audiobook_pipeline.enabled | bool)
+  tags: [media, media_acquisition]

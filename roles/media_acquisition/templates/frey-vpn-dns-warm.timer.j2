@@ -1,0 +1,16 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Periodically refresh the indexer hostnames in the VPN's DNS cache
+Documentation=file:///usr/local/bin/frey-vpn-dns-warm
+
+[Timer]
+OnBootSec=6min
+# Shorter than the TTL these sites publish (commonly 300s), so an entry is
+# refreshed before it expires and an *arr never has to make the uncached
+# lookup that was failing 35% of the time.
+OnUnitActiveSec={{ media_acquisition.vpn.dns_warm_interval }}
+AccuracySec=30s
+Unit=frey-vpn-dns-warm.service
+
+[Install]
+WantedBy=timers.target

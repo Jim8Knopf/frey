@@ -471,6 +471,28 @@ that, and both matter:
 `connect-timeout` is 15s rather than OpenVPN's 120s default, so a silent
 gateway costs seconds instead of stalling the tunnel for minutes.
 
+**Each gateway is written on three ports, not one.** Riseup serves OpenVPN over
+TCP on 80, 1194 and 53 on every gateway, and the profile lists all three per
+gateway — grouped by gateway, so an alternate transport is reached after one
+failure rather than after every gateway has failed on the same port.
+
+One port was not enough, and the failure mode is nastier than a blocked port.
+Measured 2026-11-29 on a tourist-venue uplink: TCP/80 **connected** to every
+gateway and then went silent, because the venue transparently proxies port 80 —
+it answers the handshake itself and waits for an HTTP request, so OpenVPN's TLS
+key negotiation timed out after 60s, forever, on all eight remotes. The uplink
+was fine throughout (`generate_204` answered 204). Gluetun stayed unhealthy,
+Traefik dropped the routers whose labels live on it, and Prowlarr banned all
+seven indexers for 24 hours.
+
+Note what that does to the probe: a transparent proxy **answers**, so the
+helper measured every gateway as healthy and ranked them nearest-first while
+not one of them could carry a tunnel. **A reachable port is not a usable
+transport** — the same shape as "cert validity is not a liveness check". That
+is why the fix is alternate ports in the profile rather than a cleverer probe,
+and why `frey-riseup-renew` reporting `unchanged` does not mean the tunnel
+works.
+
 ### Coming back after a long time with no uplink
 
 Two things go stale off-grid, and **neither can repair itself without
@@ -539,8 +561,8 @@ Three things keep that from turning into churn:
 
 Read the outcome from the journal, not by running it by hand:
 `sudo journalctl -u 'frey-riseup-renew*'`. One line per run — `unchanged`,
-`offline`, `busy`, `deferred`, `updated` or `reconnected` — and only the last
-two mean the tunnel actually moved.
+`offline`, `busy`, `deferred`, `rejoined`, `updated` or `reconnected` — and
+only the last three mean something actually moved.
 
 Enabling it with no credentials fails the deploy immediately with
 instructions, rather than starting an unconfigured tunnel that looks like a
@@ -567,6 +589,662 @@ deliberately:
 # Re-pull the pinned tags and recreate what moved, while you still have a
 # connection. Needs the explicit flag: a plain deploy never pulls.
 ansible-playbook ... --tags media_update -e media_update=true
+```
+
+### Restarting Gluetun strands its clients, and nothing reports it
+
+**Restarting Gluetun gives it a new network namespace. Every
+`network_mode: service:gluetun` client stays attached to the old one**, which
+has no `tun0` and no route out. Only recreating a client moves it, which is
+why `restart_vpn_and_clients()` always does both.
+
+This is the single most deceptive fault in the stack, because every check you
+would reach for says the system is fine:
+
+| What you check | What it says | Why |
+| --- | --- | --- |
+| `docker ps` | `Up (healthy)` for all of them | each healthcheck talks to `127.0.0.1` *inside the stale namespace*, and that still answers |
+| `docker inspect` | `NetworkMode: container:<id>`, matching Gluetun | a restarted container keeps its ID; only the namespace behind it was replaced |
+| Gluetun's own egress | the correct Riseup address | Gluetun is genuinely fine — it is the clients that are elsewhere |
+| qBittorrent's API | `last_external_address_v4` still set | a cached value from its last working connection |
+| Traefik | **502**, not 404 | the router exists (Gluetun is healthy), it just forwards to a port nothing listens on in that namespace |
+| `frey-media-gate` | `qBittorrent login failed - leaving downloads alone` | it reads that 502 and refuses to resume, so every torrent stays stopped |
+
+So the presenting symptom is **nothing downloading, with no error anywhere
+that names a cause** — and a 502 from a healthy container sends you to the
+middleware and the labels, which are not the problem.
+
+The one honest test is the namespace inode, because it is the only thing that
+differs:
+
+```bash
+for c in gluetun qbittorrent prowlarr jackett slskd byparr; do
+  pid=$(docker inspect -f '{{.State.Pid}}' $c)
+  printf '%-12s %s\n' "$c" "$(sudo readlink /proc/$pid/ns/net)"
+done
+```
+
+Any client whose inode differs from Gluetun's is stranded. Two corroborating
+one-liners: `docker exec qbittorrent curl -s --max-time 10 https://ipinfo.io/ip`
+fails outright while the same command in `gluetun` succeeds, and
+`/api/v2/transfer/info` reads `"connection_status":"disconnected"` with
+`"dht_nodes":0`.
+
+The repair never touches the tunnel — recreate only the clients:
+
+```bash
+cd /opt/frey/stacks/media_acquisition
+sudo docker compose up -d --no-deps --force-recreate qbittorrent prowlarr jackett byparr
+```
+
+You should not have to. **Three layers repair this without anyone in the
+van**, and they are deliberately independent:
+
+| Layer | Catches it within | Depends on |
+| --- | --- | --- |
+| `frey-vpn-netns-guard.timer` | ~1 minute | nothing but Docker |
+| `frey-riseup-renew` (every run, timer or uplink hook) | ≤1 hour | the Riseup helper running at all |
+| `FreyVpnClientsStranded` alert, critical after 10m | notifies | Prometheus + Alertmanager |
+
+`frey-vpn-netns-guard` is the one that matters day to day. It compares the
+netns inode of every client against Gluetun's once a minute and recreates
+whatever drifted — **only** the drifted ones, because a client already in the
+right namespace is working and restarting it would interrupt a download for
+nothing. `frey-vpn-netns-guard status` prints the inodes and says who is
+stranded.
+
+It watches the **invariant**, not any of the paths that break it, which is the
+point: `frey-riseup-renew` was only ever one way for the namespace to change.
+A manual `docker restart gluetun`, an OOM kill, a `compose up` that recreates
+just the tunnel, or that helper being killed mid-rebuild all strand the
+clients with no uplink event to notice.
+
+It takes **the Riseup helper's lock**, not one of its own. That helper
+recreates these same services as the last step of a tunnel rebuild, and two
+concurrent `compose up --force-recreate` runs against one service is the only
+way this guard could do harm. A held lock means stand down and report
+`deferred`; the helper finishes the job.
+
+A timer rather than a `docker events` watcher, on purpose: reacting to the
+start event would heal in seconds instead of a minute, but it needs a
+long-running daemon, and a daemon that dies quietly recreates exactly the
+problem this is here to end. A timer has no state to lose — a missed run is
+repaired by the next one.
+
+Two metrics land in the textfile directory as `media_vpn_netns.prom`:
+`frey_vpn_clients_stranded` and `frey_vpn_netns_guard_repairs_total`. The
+first is what the alert reads; a non-zero reading that survives ten minutes
+means the **guard** is broken, not that Gluetun restarted — that is normal and
+self-healing — and that nothing has downloaded since, which is why it is
+critical rather than a warning. A rising repair counter with no alert is the
+system working.
+
+`frey-riseup-renew` also repairs it on **every** run including the hourly
+timer, and reports `rejoined`. Two separate defects had to be fixed to get
+there, and both are worth remembering:
+
+- **The recreate was conditional on the tunnel coming up.** It sat after a
+  `raise RuntimeError('VPN did not become healthy')`, so on 2026-12-02 the
+  dispatcher hook fired on a bad uplink, Gluetun restarted into a new
+  namespace, the tunnel missed the 180s wait, and the exception aborted the
+  function before the clients were moved. Gluetun recovered on its own; the
+  four clients never did, and sat stranded for two days. Clients in a
+  namespace whose tunnel is down recover by themselves — the killswitch holds
+  and they get egress when it comes up. Clients in an abandoned namespace are
+  a dead end. **So the recreate is unconditional and the health verdict is
+  raised afterwards.**
+- **`tunnel_is_current()` was asking the wrong question.** It compares
+  Gluetun's start time against the profile's mtime, which stayed true
+  throughout, so every later run cleared the pending marker and printed
+  `unchanged` while the clients sat in a dead namespace. A start time says
+  nothing about where the clients are. The namespace check is now a separate,
+  unconditional step — the stack repairs the observed state rather than
+  trusting the one code path that was supposed to maintain it.
+
+The same shape as the rest of this file: **a setting correct on disk is not
+the setting the kernel is running**, and here, a container correct in
+`docker inspect` is not a container on the network you think it is.
+
+### The solver leaks browsers until it cannot start one, and nothing reports it
+
+**Byparr leaks a Firefox process every time a page crashes mid-solve.** Its
+pid cgroup fills over hours until the kernel refuses the next fork, and from
+that moment it can never solve anything again until it is recreated.
+
+Measured 2026-12-08 after sixteen hours up:
+
+| Signal | Reading |
+| --- | --- |
+| `pids.current` / `pids.max` | **462 of 512** |
+| `pids.events` | **`max 138`** — 138 refused forks |
+| `memory.peak` vs `mem_limit` | 2148040704 against 2 GiB — pinned at the ceiling |
+| `memory.events` | **214366** allocation stalls |
+| orphaned `firefox` processes | **3**, the oldest alive 3h34m |
+
+What Byparr logs is `Sandbox: SandboxBroker: thread creation failed
+(1 brokers): EAGAIN`, then `Compositor thread not started`, then
+`<process did exit: exitCode=null, signal=SIGSEGV>`. What Prowlarr logs is
+`500`/`502` from `http://byparr:8191/v1` and
+`Page.goto: Target page, context or browser has been closed`.
+
+**None of that names the cause, and the shape of the failure points away from
+it.** Only 1337x wears the Cloudflare tag, so only 1337x breaks — which reads
+as one flaky public tracker, not as a container at its limits. Byparr has
+`traefik.enable=false`, so the proxy never shows it. The healthcheck does go
+red eventually, but nothing acted on that.
+
+The cost is not the dead solver. **Prowlarr stamps `disabledTill` at
+failure+24h and every failed retry resets the full day**, so each thing that
+retried 1337x bought another 24 hours of ban. On the day this was measured
+`frey-media-gate`'s revalidation did exactly that three times in five minutes
+— from Prowlarr at 14:39, Sonarr at 14:40 and Lidarr at 14:41 — and 1337x,
+the biggest audiobook source in this inventory, had been unavailable for over
+six hours.
+
+Three changes, in the order they take effect:
+
+- **`pids_limit: 1024`** for Byparr alone, where everything else here gets
+  512. Headroom is not the fix, but it buys the hours the guard needs.
+- **`BLOCK_MEDIA=true`.** A Cloudflare interstitial is a few KB of HTML and
+  JavaScript; images, fonts and video on the page behind it were being
+  fetched, decoded and held for nothing. This is the `1g -> 2g` lesson of
+  2026-11-17 one level up, and raising the cap again is what this host cannot
+  afford — host swap was 2047/2047 MiB full with 148 MiB of RAM free. So the
+  work shrinks instead.
+- **`frey-vpn-netns-guard` grew a second arm.** It already watched one
+  invariant that is cheap to check, invisible to every health signal, and
+  repaired by one `compose up --force-recreate` under one lock. This is the
+  same shape, so it lives there rather than in a unit of its own:
+
+```bash
+frey-vpn-netns-guard status     # now also reports the solver and its pid count
+```
+
+  It trips at 80% of `pids_limit` — far above a genuinely busy solver (idle
+  Byparr runs 5 threads) and below the 90% at which forks began to fail — or
+  on a failing healthcheck, which catches a wedge that is not about pids.
+  A stopped Byparr is never started: `frey-media-gate` stops parts of this
+  stack on purpose when the van is off-grid. New metrics:
+  `frey_solver_wedged` and `frey_solver_repairs_total`.
+
+And **the gate no longer tests an indexer whose solver is down.** A test that
+cannot pass is not a test, it is a 24-hour ban. The skip is narrow —
+everything that does not need the solver still revalidates and still clears
+its own backoff — and it is driven from `media_indexers`, the same list that
+attaches the tag, so the two cannot disagree.
+
+### Watching the whole request path instead of rediscovering it
+
+`frey-audiobook-pipeline` exports what a request is stuck behind, because
+every fault above had a crisp signal nobody was reading:
+
+```bash
+frey-audiobook-pipeline status     # print the readings, change nothing
+scripts/audiobook-check.sh         # the same ground with detail, from the laptop
+```
+
+| Series | Catches |
+| --- | --- |
+| `frey_media_dirs_unwritable` | the `EACCES` import failure, between deploys |
+| `frey_indexer_ban_escalations_total` | a ban deadline being pushed further out — **not** a ban merely existing |
+| `frey_audiobook_import_unit_failed` | the import helper failing for real rather than transiently |
+| `frey_readmeabook_db_connections_idle` | ReadMeABook's leaked connections filling its fixed pool of 20 |
+| `frey_readmeabook_request_errors_recent` | errors from the **last hour**, separately from the stale total |
+| `frey_chaptarr_authors_unmonitored` + `frey_chaptarr_wanted_missing` | a request pipeline that cannot search at all |
+| `frey_audiobook_collector_success` | the collector itself, since every alert above is an expression over its series |
+
+Six warning-severity alerts sit on these. None is critical: this is not the
+gateway, and none of it justifies buzzing a phone at night.
+
+Two distinctions are the whole point, and both were learned expensively. **A
+ban that exists is not a ban that is escalating** — an indexer in backoff is
+the standing condition of a public-tracker setup, while a deadline that keeps
+moving means something is retrying into a fault and buying another 24 hours
+each time. And **an error's age matters as much as its existence** — of the
+four messages on screen on 2026-12-08, two were six days old and one two days
+old, and treating them as live sent the diagnosis to the wrong service twice.
+
+It reports symptoms, not diagnoses. The three most expensive findings that day
+needed judgement no collector reproduces: that Chaptarr answers 202 and
+silently discards the field you set, that most of those errors were stale, and
+that Byparr's 500s were a resource ceiling rather than a flaky tracker.
+
+### Gluetun pins ONE gateway, so failing over is this role's job
+
+**Nothing downloading with `gluetun` reporting `unhealthy` and every gateway
+answering is an endpoint that accepts the tunnel and routes nothing.** It is
+the third distinct "nothing is downloading" fault in this file, and it looks
+like neither of the others: the clients are in the right namespace, the
+resolver is fine, the uplink is fine, and the profile is full of healthy
+gateways.
+
+Measured on the Pi, 2026-12-10 — thirteen hours, nothing downloaded:
+
+| what was observed | what it seemed to mean |
+| --- | --- |
+| `gluetun` `Up 10 hours (unhealthy)`, `FailingStreak` 611 | the tunnel is flapping |
+| `Peer Connection Initiated`, `Initialization Sequence Completed` | the tunnel is *up* |
+| `tun0` holding `10.41.0.2/21`, `10.41.0.1` answering ICMP at 285 ms | traffic is flowing |
+| `1.1.1.1:443` and `8.8.8.8:443` both timing out | nothing is flowing |
+| all 8 gateways accepting TCP/80 from the host | Riseup is healthy |
+| `frey-riseup-renew status` → `unchanged` | the profile is correct |
+| host `generate_204` → 204, `https://1.1.1.1` → 301 | the van has internet |
+
+Every one of those readings was true. The gateway completed TLS, pushed a
+config, brought the interface up and then forwarded nothing onwards. Gluetun
+restarted the VPN **3,499 times** against it, roughly seven times a minute,
+and the killswitch held egress shut throughout — which is why a ping inside
+the container gives one reply and then `sendto: Operation not permitted`.
+
+**The amplifier is that Gluetun does not use the profile's gateway list.** It
+parses `riseup.conf`, takes the FIRST `remote` as its single endpoint and
+renders `/etc/openvpn/target.ovpn` with that one line:
+
+```bash
+# 24 remotes asked for: eight gateways on three ports
+sudo grep -c '^remote ' /opt/frey/appdata/gluetun/riseup.conf          # 24
+# one remote actually dialled
+docker exec gluetun grep '^remote ' /etc/openvpn/target.ovpn          # 1
+```
+
+So the three-port, eight-gateway profile is **not** a fallback chain, and the
+comment that said OpenVPN would ride out a dead gateway unaided was wrong.
+OpenVPN never sees remotes 2–24; Gluetun's firewall is built around the one
+endpoint it extracted, so even if it did they would be killswitched. Every
+connection attempt in the log goes to the same `address:port` forever.
+
+**Which makes failing over this role's job, and it now does it.** When the
+tunnel has failed its healthcheck `UNHEALTHY_STREAK` times in a row *and the
+van has internet*, `frey-riseup-renew` records the endpoint in use as failed,
+rewrites the profile with a different `(gateway, port)` first, and rebuilds
+the tunnel. The failure memory in `/run/frey-riseup-endpoints.json` is what
+makes it converge rather than loop: `rank()` orders by latency, and the
+broken gateway was the nearest, so without memory every rewrite re-elects it.
+That is exactly what the 13:14 rewrite did on 2026-12-10 — it "fixed" the
+profile by pointing it back at the endpoint that had been failing since 10:38.
+
+Four properties worth keeping:
+
+- **The healthcheck is the only honest judge.** Reachability cannot see this
+  fault at all, and this file already knew why — a transparent proxy answers
+  a TCP handshake it will never carry traffic for. A dead *exit* is the same
+  shape one layer further out. So `reachable()` no longer gets to say the
+  profile is fine while the tunnel says otherwise.
+- **Rotation is paced by `ROTATE_COOLDOWN` (4 min), not `RESTART_COOLDOWN`
+  (10 min).** A rebuild normally costs every client a restart, which is why
+  that cooldown exists — but while the tunnel is down the clients have no
+  route out whatever happens, so rotating is close to free. Eight gateways on
+  three ports take about ninety minutes to walk; the first alternative is
+  tried within minutes.
+- **A penalty expires after six hours.** `89.187.173.174` carried this van's
+  traffic at 12:19 and was unusable by 13:14 the same day. Gateways come back.
+- **Off-grid never rotates.** With no uplink every endpoint fails alike and
+  none of them is at fault; penalising the whole menu would leave the van
+  ordered by nothing.
+
+The timer runs every **two minutes** rather than hourly, because rotation
+works by trying an endpoint and judging it a few minutes later — the interval
+is the step size of the search, and hourly meant a day to walk the list. That
+is affordable only because a healthy tunnel settles liveness by itself: the
+run is one `docker inspect` and one certificate check, and it probes no
+gateway at all unless something is already wrong.
+
+Diagnosis, without a search and without touching the stack:
+
+```bash
+# The decisive question, and the one `status` used to dodge
+sudo frey-riseup-renew status
+#   tunnel:         unhealthy (failing streak 611)
+#   endpoint:       51.158.144.32:80
+#   verdict:        cannot carry traffic
+#   failed recently: ...
+
+# Does anything cross the tunnel, as opposed to reach the gateway?
+docker exec gluetun sh -c 'ping -c2 -W3 10.41.0.1; ping -c2 -W3 1.1.1.1'
+#   the first answering and the second not IS this fault
+
+# What Gluetun is really dialling, versus what we asked for
+docker exec gluetun grep '^remote ' /etc/openvpn/target.ovpn
+```
+
+`FreyVpnTunnelCannotConnect` fires critical after 45 minutes of this — about
+ten endpoints tried and rejected, which means no endpoint this van can reach
+works, not that a gateway died. `FreyVpnEndpointsExhausted` warns when all 24
+have failed inside six hours, which points at the venue rather than at Riseup.
+Note that the metric is only 1 when the van has internet, so a Pi parked
+off-grid never raises either.
+
+### Making sure what was requested actually arrives
+
+**No *arr ever searches its own back catalogue.** The only recurring
+acquisition task any of them runs is RSS Sync, and RSS shows what indexers
+publish *now* — it can never surface an episode that aired in 2008. Measured
+2026-12-04: **451 monitored episodes missing, 323 with nothing in the download
+client, and 420 of the 451 aired over a year earlier.** Merlin was 65 of those
+with **zero history records** — added and never searched once. The backlog only
+shrank when somebody opened the UI and clicked.
+
+`frey-media-backfill` closes that loop, every 30 minutes, three items a run.
+`frey-media-backfill status` says what it would do and which gate is shut.
+
+**Chaptarr was missing from that list until 2026-12-08, which made "I
+requested some audiobooks and nothing happened" the expected outcome rather
+than a fault.** Books are the worst case for RSS-only acquisition, not the
+mildest: an audiobook request is nearly always for a back catalogue title, and
+a novel published in 2019 is never in today's feed. So a monitored book with
+nothing on disk was searched once when it was added, if at all, and after that
+by nothing at all — Chaptarr runs no scheduled search of its own either.
+
+Measured the same day: **four requests had been sitting in AudioBookRequest
+since 2026-10-27 and 2026-10-30**, and the same author had since been added to
+Chaptarr by hand — which is what someone does when the request front end
+quietly does nothing. Worth knowing when reading that symptom: **an author
+added through Chaptarr's UI arrives unmonitored**, so it contributes nothing
+to `wanted/missing` and the backfill will not see it either. All eight authors
+on this instance were in that state. Check it before blaming the indexers:
+
+```bash
+# Authors that will never be searched, because nothing is monitoring them
+curl -fsS -H "X-Api-Key: $KEY" http://chaptarr:8789/api/v1/author |
+  python3 -c 'import json,sys; [print(a["authorName"]) for a in json.load(sys.stdin) if not a["monitored"]]'
+```
+
+**The searching is the easy part — the refusal is the feature.** The obvious
+implementation, asking each *arr to search everything missing, is the single
+most destructive thing available here, and it has already happened by
+accident. Prowlarr stamps `disabledTill` at failure + 24h and **every failed
+retry resets the full 24 hours**, so searching on a bad link does not just
+fail — it locks every indexer out for a day and keeps extending it. On
+2026-12-04 one search, run to verify something unrelated, banned all seven
+indexers because the uplink had quietly degraded to 33% packet loss.
+
+So nine gates sit in front of the search, and a run that skips is the normal,
+correct outcome:
+
+| Gate | Why it earns its place |
+| --- | --- |
+| `uplink` | connectivity must be `full`. A captive portal answers every probe and resolves nothing useful |
+| `metered` | someone's phone hotspot. Only an explicit `yes` counts — NetworkManager guesses `yes (guessed)` for almost every public network |
+| `quality` | **loss is the one the ban needed and did not have** — `full` plus a 204 told us nothing while the link sat at 33% loss. RTT is only a backstop against a pathological link, deliberately generous: see [below](#latency-is-a-backstop-not-a-gate) |
+| `tunnel` | searches leave through the VPN; no tunnel, no search |
+| `dns` | the clients resolve through Gluetun, **not** `frey-media-dns`, so the host resolving perfectly says nothing. When this breaks, .NET raises `SocketException(11)` under `ConnectToTcpHostAsync` — EAI_AGAIN — and every indexer "fails" into an escalating ban. Probed as described [below](#proving-dns-works-inside-the-tunnel) |
+| `indexer-banned` | only when **nothing** is usable. Searching with every indexer in backoff returns no results and stamps a fresh failure on each, escalating every ban. One flaky tracker does **not** block: a search skips an indexer Prowlarr has disabled, so it cannot extend that ban — and blocking on "any ban" was measured holding the backlog shut while six of seven indexers were healthy |
+| `indexer-health` | **`IndexerSearchCheck` only.** `IndexerStatusCheck`/`IndexerLongTermStatusCheck` mean *some* indexer is down, the standing condition of a public-tracker setup. And `IndexerRssCheck` means no indexer has RSS *sync* enabled — a different capability from search, and this only searches: measured 2026-12-07 blocking the backlog while six of seven indexers were usable and searching fine |
+| `queue-full` | piling work onto a client that is already stalling turns downloads into Cleanuparr reaps, and reaps into an exhausted blocklist. Counted in **torrents** (`max_active_torrents`), never in queue records — an *arr queue is per *episode*, and Sonarr was measured reporting 111 records for 14 torrents, so a record-based cap throttles TV at roughly an eighth of its intended value |
+| `backoff` | a ban appearing right after our own searches means the gate judged the link wrong. Back off 6h, doubling to 24h |
+
+**It searches whole seasons, not episodes, and that is the single biggest
+lever.** Searching per episode is the wrong unit for a back catalogue.
+Measured 2026-12-07: 323 missing episodes spanned just **28 (series, season)
+groups**, and *not one* was a lone episode — 24 of the 28 were at least 75%
+missing and most were a complete season (Scrubs S1–S8, Merlin S1–S5 entire).
+
+| | per episode | per season |
+| --- | --- | --- |
+| indexer requests for that backlog | 323 | **28** (−91%) |
+| runs at three a time | 108 | **10** |
+| episodes per successful grab | 1 | **10–25** |
+| torrents added to the client | up to 323 | 28 |
+
+Fewer requests matter more than speed here: every incident in this file came
+from an indexer request going wrong, and the ban it earns is measured in days.
+It also matches how the content exists — old shows are published as packs, and
+this library already fills that way, with Sonarr's queue holding 111 episode
+records from just 14 torrents. And fewer, larger torrents mean less stall
+pressure, so fewer Cleanuparr reaps and less blocklist exhaustion.
+
+A season becomes a pack search once `season_pack_threshold` (0.75) of it is
+missing. Below that a pack would re-download episodes already on disk, so the
+stragglers are searched individually. Episodes already in the download client
+do not count toward the fraction — if most of a season is already coming, a
+pack would only duplicate it. Movies and albums have no `season_command` and
+are always searched per item.
+
+**Everything wanted eventually gets a turn.** Selection is
+never-searched-first, then longest-ago, with a one-week re-search window — so
+the backlog rotates instead of the first page being searched forever, which is
+the only reason "everything requested is eventually searched" is true rather
+than aspirational. The schedule is keyed on whatever was actually searched: a
+season pack marks the *season*, so it is not re-requested episode by episode
+next run.
+
+**It also releases old blocklist entries**, because otherwise "everything
+requested gets downloaded" is false by construction. Every one of the 104
+download failures in history read `Manually marked as failed` — Cleanuparr
+reaping a download that stalled on a weak uplink. It blocklists the release and
+asks for another, and an episode eventually runs out of candidates and can
+**never** be grabbed again: Robin Hood was 20 blocklisted of 23 still missing,
+The IT Crowd 18 of 21, Zorro 9 of 10. Those releases were never bad — the
+transport was. Entries older than a day are released two per run, and the
+search pass picks the episode up again.
+
+`media_backfill.prom` carries the backlog, the searches and release counters,
+and `frey_backfill_blocked{reason=...}` so the shut gate is visible in Grafana.
+`FreyBackfillNotProgressing` warns if nothing has been searched for 48h while
+items are still wanted — that is a gate stuck shut, not a gate doing its job.
+
+Tuning lives in `media_acquisition.backfill`. If indexers ever start getting
+banned, `max_items_per_run` and `interval` are the first two things to move,
+not the quality thresholds. If the backlog is not draining and the gate reads
+`queue-full` while the client looks idle, raise `max_active_torrents` — and
+check you are reading torrents and not episode records before believing the
+number.
+
+### Making indexer search reliable without weakening the tunnel
+
+Searches were coming back empty while every indexer site answered fine from
+the host. The cause was DNS inside the VPN namespace, and the fix is three
+changes that are **all strictly inside the encrypted tunnel** — nothing moved
+to plaintext, nothing bypasses the VPN, the killswitch is untouched.
+
+Measured, as uncached lookups inside the namespace:
+
+| change | failure rate |
+| --- | --- |
+| (as shipped) | **35%** (7 of 20) |
+| three DoT upstreams instead of one | 20% |
+| + tolerant healthcheck | **10%** |
+| + warmed cache | searches no longer make the uncached lookup at all |
+
+Why it mattered so much: an *arr search resolves five to seven indexer
+hostnames, and **one failed lookup reads to it as a failed indexer** — no
+results, plus an escalating 24h ban. At 35% per lookup that is ~90% certain
+per search.
+
+**1. More than one upstream resolver.** Gluetun ships with `cloudflare`
+alone, so a reset TLS handshake to `1.1.1.1:853` had nowhere to retry — and
+the journal was full of `renewing dead connection ... read: connection reset
+by peer`. `media_acquisition.vpn.dns_upstreams` is now
+`cloudflare,quad9,google`. Still DoT, still encrypted, three independent
+endpoints.
+
+**2. A healthcheck that does not rebuild the tunnel over a blip.** Every
+rebuild flushes Gluetun's DNS cache *and* drops its upstream TLS connections,
+so the next lookups fail. Measured: three rebuilds in twelve minutes, every
+one of them `restarting VPN because it failed to pass the healthcheck` — not
+an OpenVPN disconnect. At the 30s default, a link NetworkManager rated `full`
+for only 52 of 82 samples trips it constantly.
+
+`health_initial_wait` is now 120s, with a 60s addition per consecutive failure
+and a 20s probe interval. **Tolerance here is the secure direction, not a
+trade-off**: while the tunnel is down the killswitch means traffic *stops*
+rather than leaking, so patience costs idle time and nothing else. After the
+change: **zero** healthcheck rebuilds in ten minutes.
+
+**3. A warm cache, so searches never make the fragile lookup.**
+`frey-vpn-dns-warm`, every 3 minutes, resolves the indexer hostnames through
+Gluetun's own resolver while the tunnel is healthy. Cached lookups never touch
+the upstream — that was visible throughout the diagnosis, with `archive.org`
+resolving instantly from cache while every fresh name timed out.
+
+The hostnames are **discovered from Prowlarr**, unioned with
+`dns_warm_extra_hosts`, because the names an *arr actually resolves are not
+the configured `baseUrl`: the Cardigann definitions call separate API hosts,
+and Prowlarr was dying on `apibay.org` and `movies-api.accel.li` while all
+seven site hosts resolved from cache. One retry per host, because the first
+failure is usually the upstream connection being re-established.
+`frey-vpn-dns-warm status` lists what it would warm;
+`frey_vpn_dns_warm_hosts` reports how many are held.
+
+**None of this changes the security posture.** Verify it rather than trust it:
+
+```bash
+docker inspect gluetun --format '{{range .Config.Env}}{{println .}}{{end}}' \
+  | grep -E 'FIREWALL_ENABLED|DNS_UPSTREAM_RESOLVER_TYPE|DNS_KEEP'
+docker logs gluetun 2>&1 | grep -i 'firewall.*enabled successfully'
+```
+
+Expect the killswitch on, `DNS_UPSTREAM_RESOLVER_TYPE=DoT`, and
+`Keep existing nameserver(s): no` — the last one is what guarantees the stack
+never falls back to the venue's resolver. Clients resolve via `127.0.0.1`
+inside the namespace, which forwards over TLS through the tunnel.
+
+### Latency is a backstop, not a gate
+
+**Average RTT is the wrong statistic for this uplink, and setting it tight
+stopped the backlog draining.** Measured over the first 48 hours of
+`frey-media-backfill` running unattended — 82 runs, of which only **4**
+searched:
+
+| verdict | runs |
+| --- | --- |
+| `quality` | 33 |
+| `uplink` | 30 |
+| `dns` | 6 |
+| **searched** | **4** |
+| `queue-full` / `indexer-banned` / `tunnel` / `indexer-health` | 7 |
+
+`quality` was the biggest single blocker, and almost all of it was latency at
+**0% packet loss** — a 400 ms ceiling against a link that routinely averages
+more than that.
+
+The reason is jitter, not distance. Thirty pings on 2026-12-07 gave a floor of
+**55–114 ms** with `mdev` of **80–268 ms**, producing averages of
+167/237/336/358/422/515 ms. The path is short; the average is dragged up by
+bufferbloat spikes. An indexer request has a 15–100 s timeout and does not
+care. And nothing in the 2026 ban events was caused by latency — they were
+**loss** (33%) and **DNS** (EAI_AGAIN).
+
+So `max_packet_loss_pct` (10) is the real gate and `max_rtt_ms` is now 1500,
+catching only a link that is pathologically slow rather than merely jittery.
+If searches ever do start failing on a slow-but-lossless link, the
+post-search ban check backs off on its own — that safety net is what makes a
+generous ceiling affordable.
+
+The other 30 refusals were `uplink`, i.e. NetworkManager reporting
+connectivity as something other than `full`. That is the van genuinely having
+no usable internet for a third of the time, and is not tunable.
+
+Worth knowing: this uplink reports `GENERAL.METERED: yes (guessed)`, so
+treating a guess as fact would stop the backfill running at all. Only an
+explicit `yes` counts.
+
+### Proving DNS works inside the tunnel
+
+Two things ask this question — `frey-media-backfill` before it searches, and
+`frey-media-gate` before it revalidates indexers — and both get it from
+`tunnel_dns_is_answering()`, because getting it wrong is expensive in a
+specific way.
+
+**Prowlarr's backoff escalates.** It is not a flat 24 hours: each consecutive
+failure pushes `disabledTill` further out. Measured 2026-12-05T07:30Z, five
+indexers had all failed at 07:24:3x — one minute after `frey-media-gate`
+revalidated them — and their bans were spread across **+15 min, +3 h, +6 h,
++24 h and +24 h**. `docker logs prowlarr` gave the cause as
+`SocketException(…, 11)` on `apibay.org`: EAI_AGAIN, DNS, not the indexers.
+The resolver recovered minutes later and the escalated bans stayed. So the
+30-minute revalidation was a **ban amplifier** on an intermittent resolver,
+and the backlog could not drain even once the link was fine.
+
+The fix is simply not to test when the resolver cannot answer. The hard part
+was finding a probe that tells the truth, and the two obvious ones both lie:
+
+- **A known hostname answers from cache** long after the upstream died.
+  `archive.org` resolved while every fresh name timed out, and
+  `getent hosts apibay.org` succeeded minutes after Prowlarr had failed on
+  precisely that name. This is why the original check — "at least one indexer
+  hostname resolves" — passed while searching was impossible: all seven site
+  `baseUrl` hosts were cached, and the Cardigann definitions call *different*
+  hostnames (`apibay.org`, `movies-api.accel.li`).
+- **A reserved TLD is answered locally.** `nslookup x.invalid` returned
+  NXDOMAIN instantly in the same window, because the resolver handles reserved
+  names itself without ever consulting its upstream.
+
+What works is a **random label under a real domain** —
+`frey-dnsprobe-<random>.cloudflare.com`. It cannot be cached and cannot be
+answered locally, so it exercises exactly the path a search needs. A working
+resolver replies NXDOMAIN, or an address if the domain wildcards; a broken one
+times out.
+
+**Read the output, never the exit status.** Real `nslookup` exits non-zero for
+NXDOMAIN *and* for a timeout, so an exit-status verdict calls a perfectly
+healthy resolver broken. The only names queried are ones that cannot exist,
+one per run, and always from inside the tunnel — no venue resolver ever sees
+them. `media_acquisition.uplink_gating.dns_probe_domain` changes the domain.
+
+A skipped revalidation deliberately does **not** start the per-service
+cooldown: it is a test not attempted rather than a failed one, so the next gate
+run retries the moment DNS returns instead of waiting out
+`INDEXER_RETRY_SECONDS`.
+
+### The codec policy, and why it is not in Recyclarr
+
+**The Pi 5 has no video encoder**, so every Jellyfin transcode is software and
+competes with the gateway for CPU. Which codec a release carries decides
+whether a play is free or expensive, and the two problem codecs are *not*
+treated alike:
+
+| codec | Pi 5 hardware | policy | score |
+| --- | --- | --- | --- |
+| H.264 | decode | preferred | 0 (wins on the language score alone) |
+| HEVC / x265 | **decode works** | penalised, not banned | −200 |
+| AV1 | none at all | effectively rejected | −10000 |
+
+HEVC direct-plays to a TV or a Jellyfin app; only browsers cannot take it and
+force a transcode. AV1 has no hardware decode here at all. And banning both
+would have been actively harmful: measured 2026-12-07, the **only** 1080p
+releases of Merlin on the configured indexers were x265 and AV1, so a blanket
+reject would have made 65 wanted episodes permanently unobtainable.
+
+**The arithmetic matters**, because custom format scores are additive with the
+language scores and the profile minimum is 0:
+
+```
+English (+500) + x265 (-200) =  +300  -> allowed, ranked below H.264
+German  (+300) + x265 (-200) =  +100  -> allowed
+no language match + x265     =  -200  -> rejected
+anything        + AV1        < -9000  -> rejected
+```
+
+Raising the x265 penalty past the primary language score silently turns a
+preference into a ban. That is the one number to be careful with.
+`minFormatScore` is deliberately never written by this policy — it belongs to
+the language policy, and changing it here would alter that silently.
+
+**Why not Recyclarr.** Same reason as the language policy, and it is worth
+being blunt: `profiles.score_overrides` in `defaults/main.yml` has **never
+reached either application**. Recyclarr must fetch the TRaSH Guides over the
+uplink first, and until 2026-12-07 it had no resolver of its own at all — it
+used Docker's embedded DNS, which could not resolve `github.com`, so every
+nightly run died with `Could not resolve host` after deleting its own git
+cache. Measured that day: Sonarr had **2** custom formats, both from the
+language policy, and HEVC and AV1 were accepted as readily as H.264.
+
+The resolver is fixed (`stack_dns()` now covers bazarr, recyclarr and
+cleanuparr, which had been missed), and the guides clone succeeds — but
+Recyclarr's config in this repo is still written against an **old schema**: it
+names include templates like `sonarr-v4-quality-profile-web-1080p` that no
+longer exist, and modern templates are self-contained configs keyed by
+`trash_id` with `custom_format_groups`. Until that is rewritten, Recyclarr
+syncs nothing, which is why the policy lives in
+`configure/codecs.yml` and talks only to the two containers.
+
+Verify it without spending an indexer request — `parse` matches custom formats
+offline:
+
+```bash
+curl -s -G --data-urlencode 'title=Show.S01E01.1080p.AV1-GRP' \
+  -H "X-Api-Key: $KEY" http://127.0.0.1:8989/api/v3/parse | jq '.customFormats[].name'
 ```
 
 ## Download Speed

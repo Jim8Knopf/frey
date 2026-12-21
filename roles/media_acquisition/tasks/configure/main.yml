@@ -123,6 +123,20 @@
     - media_acquisition
     - media_config
 
+- name: Apply the codec policy
+  ansible.builtin.include_tasks:
+    file: codecs.yml
+    # apply: is required - see the note on the include above.
+    apply:
+      tags:
+        - media
+        - media_acquisition
+        - media_config
+  tags:
+    - media
+    - media_acquisition
+    - media_config
+
 - name: Configure Prowlarr
   ansible.builtin.include_tasks:
     file: prowlarr.yml

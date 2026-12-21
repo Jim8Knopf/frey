@@ -1,0 +1,66 @@
+---
+# Drains the wanted backlog that nothing else ever searches -- see
+# roles/media_acquisition/templates/frey-media-backfill.py.j2 for why it has
+# nine preflight gates rather than simply asking each *arr to search
+# everything missing (which banned all seven indexers for 24h on 2026-12-04).
+- name: Install the media backfill helper
+  ansible.builtin.template:
+    src: frey-media-backfill.py.j2
+    dest: /usr/local/bin/frey-media-backfill
+    owner: root
+    group: root
+    mode: "0750"
+    validate: "python3 -m py_compile %s"
+  when: media_acquisition.backfill.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Create the media backfill state directory
+  ansible.builtin.file:
+    path: "{{ media_acquisition.backfill.state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: media_acquisition.backfill.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Install the media backfill units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - frey-media-backfill.service
+    - frey-media-backfill.timer
+  register: backfill_units
+  when: media_acquisition.backfill.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Reload systemd for the media backfill
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - media_acquisition.backfill.enabled | bool
+    - backfill_units is changed
+  tags: [media, media_acquisition]
+
+- name: Enable the media backfill timer
+  ansible.builtin.systemd_service:
+    name: frey-media-backfill.timer
+    enabled: true
+    state: started
+  when:
+    - media_acquisition.backfill.enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_acquisition]
+
+# Deliberately NOT run during the deploy. Every other helper in this role is
+# safe to invoke on the spot; this one issues indexer searches, and a deploy
+# often runs on whatever link the van happens to have. The timer picks it up
+# within the interval, and only when its own gates agree.
+- name: Remove the media backfill when it is disabled
+  ansible.builtin.include_tasks: backfill_absent.yml
+  when: not (media_acquisition.backfill.enabled | bool)
+  tags: [media, media_acquisition]
