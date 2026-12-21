@@ -284,6 +284,54 @@ once it has an English release instead of churning forever.
 Jellyfin's *audio track* is the other half, and is not settable from here —
 see Known Gaps.
 
+## Subtitles, And Why Bazarr Fetched Nothing For Seven Weeks
+
+Bazarr ran from 2026-10-27 to 2026-12-21 and downloaded **not one subtitle**,
+while reporting `Up (healthy)` the whole time. Two independent reasons, both
+now converged by `tasks/configure/bazarr.yml` (`--tags subtitles`):
+
+**1. No providers were enabled.** `general.enabled_providers` was `[]`. The
+seed template said picking them was "a one-time step on first visit to
+bazarr.frey" — and claimed they *couldn't* be seeded from Ansible. Half of
+that was wrong (they are plain keys in `config.yaml`, not database state) and
+the other half is the lesson: **a manual step recorded in a comment is a step
+that does not happen.** Seven weeks later nobody had visited.
+
+The three providers in `media_acquisition.subtitles.providers` need no
+account, API key or user-agent, verified against Bazarr 1.6.2. Two that look
+free and are not — `subf2m` ("User-agent config missing") and `subsource`
+("Api_key must be specified") — are deliberately excluded: each **throttles
+itself for twelve hours** on a `ConfigurationError`, so enabling a provider
+you cannot configure is worse than omitting it. `opensubtitlescom` is much
+the best source and wants only a free account; add it once credentials are
+vaulted.
+
+**2. A picture is not a subtitle on this host.** This is the subtler one. With
+`use_embedded_subs` on and `ignore_pgs_subs` off, Bazarr counted the PGS
+tracks already inside a file as satisfying the language profile — so it
+reported `missing_subtitles: []` and searched for nothing. Perfectly correct
+in general, and exactly wrong here: **PGS and VobSub are images, and Jellyfin
+can only deliver them by burning them into the video**, which is a full
+re-encode on a Pi with no video encoder. Selecting one turns a direct play
+back into the 0.886x-realtime stall that `frey-transcode` exists to remove.
+`subtitles.ignore_image_subs` therefore discounts them, which is what sends
+Bazarr looking for the text subtitle that streams for free.
+
+The 1978 LOTR went from `missing_subtitles: []` to `['en', 'de']` the moment
+that flag flipped, and an English SRT (1,184 cues, 90.56% match, from
+subtitlecat) arrived seconds later. Jellyfin's `LibraryMonitor` picked the new
+`.en.srt` up by itself 90 seconds after that.
+
+**Still manual:** language *profiles*, and attaching one to a title, really
+are database state. The task does not invent them — it **reports** when none
+exists, because that is the other state in which Bazarr silently does nothing.
+
+Two tag traps were hit building this, both the same shape as the
+`--tags transcode` one in `media_library`: the narrow tag has to be on the
+`include_tasks` that *reaches* `configure/`, or no role task runs at all; and
+it must **not** go in that include's `apply:`, which would stamp it onto every
+wiring task and make the narrow tag run the lot.
+
 ## The Resolver, And Why Indexers Kept Breaking
 
 `frey-media-dns` is a dnsmasq container with one job: **delete AAAA records**.

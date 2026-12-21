@@ -1,0 +1,143 @@
+---
+# ==============================================================================
+# Bazarr: subtitle providers, and what counts as "already has subtitles"
+#
+# WHY THIS EXISTS
+#
+# Bazarr ran from 2026-10-27 to 2026-12-21 and fetched nothing, ever, while
+# looking perfectly healthy. `bazarr-config.yaml.j2` said so itself:
+#
+#     SCOPE, honestly: subtitle language profiles and provider credentials
+#     live in Bazarr's database, not in this file, so they cannot be seeded
+#     from Ansible. Pick your providers and attach the language profile on
+#     first visit to bazarr.frey; that is a one-time step...
+#
+# Half of that is wrong and the other half is the trap. `enabled_providers`
+# and the ignore-flags below are NOT in the database -- they are plain keys in
+# config.yaml, so they can be converged. And a "one-time manual step" written
+# in a comment is a step that does not happen: it had not, seven weeks later.
+#
+# The seed template is `force: false` so Bazarr owns the file afterwards,
+# which is why this converges through the API instead of rewriting it -- the
+# same reason the *arr policies go through their APIs.
+#
+# WHAT IS STILL MANUAL
+#
+# Language PROFILES, and attaching one to a title, really are database state.
+# This does not invent them; it reports when they are absent, because that is
+# the state in which Bazarr silently does nothing.
+# ==============================================================================
+
+- name: Read Bazarr's own configuration for its API key
+  # Ansible does not own this key -- Bazarr generates it on first start and
+  # writes it to `auth.apikey`, NOT `general.apikey`. Looking in the wrong
+  # section reads as "Bazarr has no API key" and every call then 401s.
+  ansible.builtin.slurp:
+    src: "{{ media.appdata_dir }}/bazarr/config/config.yaml"
+  register: media_bazarr_conf_raw
+  no_log: true
+  tags: [media, media_acquisition, media_config, subtitles]
+
+- name: Extract the Bazarr API key
+  ansible.builtin.set_fact:
+    media_bazarr_key: >-
+      {{ (media_bazarr_conf_raw.content | b64decode | from_yaml).auth.apikey | default('') }}
+  no_log: true
+  tags: [media, media_acquisition, media_config, subtitles]
+
+- name: Read Bazarr's current settings
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/system/settings"
+    method: GET
+    headers:
+      Host: "bazarr.{{ frey.local_domain }}"
+      X-API-KEY: "{{ media_bazarr_key }}"
+    status_code: 200
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  register: media_bazarr_settings
+  failed_when: false
+  when: media_bazarr_key | length > 0
+  tags: [media, media_acquisition, media_config, subtitles]
+
+- name: Note that Bazarr could not be configured
+  ansible.builtin.set_fact:
+    media_wiring_failures: >-
+      {{ media_wiring_failures + ['bazarr: no API key in ' ~ media.appdata_dir ~
+         '/bazarr/config/config.yaml (auth.apikey), or the API did not answer'] }}
+  when: >-
+    media_bazarr_key | length == 0
+    or media_bazarr_settings.status | default(0) != 200
+  tags: [media, media_acquisition, media_config, subtitles]
+
+- name: Apply the subtitle provider and image-subtitle policy to Bazarr
+  # IMAGE-BASED SUBTITLES MUST NOT COUNT AS SUBTITLES ON THIS HOST.
+  #
+  # With `use_embedded_subs` on and these flags off, Bazarr treated the PGS
+  # tracks already inside a file as satisfying the language profile, reported
+  # `missing_subtitles: []`, and never fetched anything. But PGS and VobSub are
+  # pictures: Jellyfin can only deliver them by BURNING THEM INTO THE VIDEO,
+  # which is a full re-encode -- and this Pi has no video encoder, so that is
+  # precisely the 0.886x-realtime stall that `frey-transcode` exists to avoid.
+  #
+  # So on this host a picture subtitle is not a subtitle. Ignoring them is what
+  # makes Bazarr go and find a text one that streams for free.
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/system/settings"
+    method: POST
+    headers:
+      Host: "bazarr.{{ frey.local_domain }}"
+      X-API-KEY: "{{ media_bazarr_key }}"
+    body_format: form-urlencoded
+    # A list renders as repeated keys, which is what `enabled_providers`
+    # needs: it is in Bazarr's `array_keys`, and a single bare value would be
+    # stored as a string instead of a one-element list.
+    body:
+      settings-general-enabled_providers: "{{ media_acquisition.subtitles.providers }}"
+      settings-general-ignore_pgs_subs: "{{ media_acquisition.subtitles.ignore_image_subs | bool | lower }}"
+      settings-general-ignore_vobsub_subs: "{{ media_acquisition.subtitles.ignore_image_subs | bool | lower }}"
+    status_code: [200, 204]
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  # `uri` never reports changed, so the comparison above is what makes a
+  # re-run honest: this only fires when the live settings differ.
+  when:
+    - media_bazarr_settings.status | default(0) == 200
+    - >-
+      (media_bazarr_settings.json.general.enabled_providers | default([]) | sort)
+      != (media_acquisition.subtitles.providers | sort)
+      or (media_bazarr_settings.json.general.ignore_pgs_subs | default(false) | bool)
+         != (media_acquisition.subtitles.ignore_image_subs | bool)
+      or (media_bazarr_settings.json.general.ignore_vobsub_subs | default(false) | bool)
+         != (media_acquisition.subtitles.ignore_image_subs | bool)
+  changed_when: true
+  tags: [media, media_acquisition, media_config, subtitles]
+
+- name: Check whether Bazarr has a language profile at all
+  ansible.builtin.uri:
+    url: "{{ media_api_base }}/api/system/languages/profiles"
+    method: GET
+    headers:
+      Host: "bazarr.{{ frey.local_domain }}"
+      X-API-KEY: "{{ media_bazarr_key }}"
+    status_code: 200
+    timeout: "{{ media_acquisition.configure.api_timeout }}"
+  register: media_bazarr_profiles
+  failed_when: false
+  when: media_bazarr_settings.status | default(0) == 200
+  tags: [media, media_acquisition, media_config, subtitles]
+
+- name: Report that Bazarr will do nothing until a language profile exists
+  # Not a failure: a van with no subtitle requirement is a legitimate state.
+  # But it IS the state in which Bazarr runs for weeks fetching nothing while
+  # every container reads healthy, so it must be said out loud rather than
+  # left in a comment somebody reads once.
+  ansible.builtin.debug:
+    msg: >-
+      Bazarr has no language profile, so nothing is ever "missing" and no
+      subtitle will ever be downloaded. Create one at
+      bazarr.{{ frey.local_domain }} (Settings -> Languages), covering
+      {{ media.languages.primary }}/{{ media.languages.secondary }}, then
+      attach it to the titles you want subtitled.
+  when:
+    - media_bazarr_profiles.status | default(0) == 200
+    - (media_bazarr_profiles.json | default([])) | length == 0
+  tags: [media, media_acquisition, media_config, subtitles]

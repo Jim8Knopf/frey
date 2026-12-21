@@ -374,6 +374,63 @@ is what host memory exhaustion looks like from the sofa — see the solver
 starvation trap under Monitoring. Check `free -m`, iowait and
 `docker ps | grep unhealthy` before touching anything in the media stack.
 
+**A file that needs transcoding is a file that cannot be watched**, so
+`frey-transcode` converts those once, offline, and every later play is a
+direct play. It runs ffmpeg *inside the jellyfin container* — not because that
+is convenient but because the container is capped at 2.0 of 4 cores, so a
+three-hour encode structurally cannot starve the gateway. It runs on the Pi
+rather than a laptop because the 2.4 GHz link is slower than the slow CPU:
+28 GB each way at ~35 Mbit/s costs more than encoding at 0.8x realtime does.
+`veryfast` is measured-best here (`medium` is 2.2x slower and produced a
+*bigger* file). It unmonitors the movie in Radarr **before** encoding, because
+a monitored movie whose file has dropped below the profile cutoff is one RSS
+run away from re-downloading the 28 GB original. Timer ships disabled; see
+`roles/media_library/README.md`.
+
+**A tool that has been deployed for two weeks is not a tool that has run.**
+`frey-transcode` shipped on 2026-12-08, reported `gates: clear`, and the one
+file it existed for was still VC-1 on 2026-12-21 — Jellyfin logged six
+abandoned transcodes of it at 0.885x the night before. Three separate faults
+were waiting for the first live run, and none of them is visible from
+`status` or `--dry-run`:
+
+- **`--only` is how you convert the film somebody is waiting for.** The scan
+  returns the library in `os.walk` order and `max_per_run` is 1, so a bare
+  `run` converts whichever file the walk reached first — which was a different
+  film, three runs and ~8 hours away from this one.
+- **The library is mounted read-only in jellyfin**, so an encode aimed beside
+  the original dies on `Error opening output … Read-only file system` the
+  instant ffmpeg opens it. It is staged in `/transcodes` instead — read-write,
+  same filesystem, so the swap is still two renames.
+- **Run by hand, the Radarr guard was inert.** The key lives in an
+  `EnvironmentFile` that only the systemd unit loads, and an empty key read
+  downstream as "Radarr does not know this movie". It now reads that file
+  itself and **refuses** without a key. Related: `--tags transcode` used to
+  overwrite that file with an *empty* key, because `media_secrets` is built by
+  tasks that did not carry the tag — a green `changed=1` that disarmed the
+  guard. **Any template rendering a secret behind `| default('')` can do
+  this**; the task now refuses to write an empty value at all.
+
+And a fourth, found only by letting the conversion finish: **CRF promises
+nothing about bitrate.** Half the candidate rule is "this bitrate is above
+what the AP carries", and a 245-minute CRF 20 encode of LOTR 1978 produced
+**15.1 Mbps** against a 4.5 Mbps estimate — fixing the codec and leaving the
+bandwidth problem one notch under the threshold that had selected the file.
+1978 hand-drawn animation is full of grain, and grain is the most expensive
+thing there is at a fixed quality target. `max_output_mbps` now applies VBV,
+and because a converted file is never re-converted automatically, one that
+*misses* the target is reported (`status`, `frey_transcode_over_budget`)
+rather than silently dropped from the scan. Calibrate against what actually
+plays here: 3.2 Mbps (Fellowship) to 8.2 Mbps (Rings of Power) are watched
+through without complaint, so the re-encode targeted that band and landed at
+6.7 Mbps.
+
+**Jellyfin picks the new file up on its own** — `EnableRealtimeMonitor` plus
+two renames in a watched directory gave a refresh 55 s after the swap, with
+`MovieMetadataService: File changed, pruning extracted data`. That re-probe is
+load-bearing: Jellyfin decides whether to transcode from its *cached*
+`MediaStreams`, so without it the server keeps believing the file is VC-1.
+
 ### Monitoring
 
 Four independently switchable layers: metrics (Prometheus, node-exporter,

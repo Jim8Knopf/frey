@@ -27,6 +27,11 @@
     - media
     - media_acquisition
     - media_config
+    # `subtitles` is here because configure/bazarr.yml carries that tag and
+    # reads media_api_base. A narrow tag that skips the task defining the
+    # fact it needs is the trap that wrote an EMPTY Radarr key over a good
+    # one in media_library on 2026-12-21; don't repeat it one role over.
+    - subtitles
 
 - name: Wait for Servarr APIs to become available
   ansible.builtin.uri:
@@ -213,6 +218,22 @@
     - media
     - media_acquisition
     - media_config
+
+- name: Configure Bazarr's subtitle providers and image-subtitle policy
+  ansible.builtin.include_tasks:
+    file: bazarr.yml
+    apply:
+      tags:
+        - media
+        - media_acquisition
+        - media_config
+        - subtitles
+  when: media_acquisition.services.bazarr.enabled | bool
+  tags:
+    - media
+    - media_acquisition
+    - media_config
+    - subtitles
 
 - name: Report wiring problems
   ansible.builtin.debug:

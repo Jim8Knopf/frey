@@ -44,6 +44,12 @@
         - media
         - media_acquisition
         - media_config
+        # `subtitles` is deliberately NOT applied here. `apply` adds its tags
+        # to every task in the included file, so putting it here would make
+        # --tags subtitles run the whole wiring chain and the narrow tag would
+        # stop being narrow. It belongs on this include's own `tags:` below,
+        # which is what lets the include be REACHED; inside, only the tasks
+        # that declare `subtitles` themselves then run.
   when:
     - media_acquisition.configure.enabled
     - not ansible_check_mode
@@ -51,3 +57,4 @@
     - media
     - media_acquisition
     - media_config
+    - subtitles

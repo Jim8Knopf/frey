@@ -1,0 +1,877 @@
+#!/usr/bin/env python3
+# =============================================================================
+# frey-transcode - re-encode files this host cannot stream, once, offline
+# Managed by Ansible role: media_library. Do not edit on the Pi.
+# =============================================================================
+#
+# WHAT IT IS FOR
+#
+# Three files in a 187-file library could not be streamed over FreyHub,
+# measured 2026-12-08: a 22.3 Mbps VC-1 REMUX that forces both a software
+# decode and a software encode (0.886x realtime on an IDLE Pi, so it stalls
+# forever), and two H.264 REMUXes at 29.7 and 37.7 Mbps against an AP that
+# carries maybe 35-40 Mbit/s of real TCP. Re-encoding them to ~4.5 Mbps H.264
+# + AAC makes all three direct-play and takes 76 GB to ~12 GB.
+#
+# THE FIVE THINGS THAT MAKE THIS SAFE
+#
+# 1. It runs ffmpeg INSIDE the jellyfin container, which is capped at 2.0 of
+#    the Pi's 4 cores. The encode therefore cannot starve the gateway -- the
+#    one service this host may never lose -- no matter how long it runs.
+#    (`nice` on the `docker exec` client would NOT reach the container's task,
+#    so the nice level is applied inside.)
+#
+# 2. The original is never deleted before the replacement is verified: the
+#    output must ffprobe as H.264, carry audio, and match the source duration
+#    within a tolerance. A truncated encode is the failure that matters and it
+#    shows up there.
+#
+# 3. The swap is rename-based on one filesystem, so there is no window where
+#    the file is half-written. A crash mid-swap leaves a visible `.frey-old`
+#    beside the film, and the next run refuses to touch that title until a
+#    human has looked.
+#
+# 4. Radarr is unmonitored BEFORE the encode starts, not after. Left
+#    monitored, its next RSS run sees a file below the HD-1080p profile's
+#    Remux-1080p cutoff and re-downloads the 28 GB original over a metered
+#    uplink. Doing the bookkeeping first means a 2-hour job is never begun
+#    unless it can be finished safely. With no API key the unmonitor can
+#    neither be done nor checked, so that is a refusal and not a shrug --
+#    see radarr_key(), which is the bug this had when run by hand.
+#
+# 5. The filename does not change. It is tempting to rewrite "REMUX VC-1" into
+#    something truthful, but a rename risks breaking the library's match for
+#    an operation that has already deleted a 22 GB original, and Jellyfin and
+#    ffprobe both report the real codec from the container anyway. The truth
+#    goes in a sidecar next to the file and in the metrics instead.
+#
+# RUN IT BY HAND
+#
+#   frey-transcode status     list candidates and what they would become
+#   frey-transcode run        convert up to max_per_run, honouring the gates
+#   frey-transcode run --dry-run    decide everything, change nothing
+#   frey-transcode run --only "1978"    convert one named title first
+#
+# --only EXISTS BECAUSE THE SCAN ORDER IS NOT THE WATCHING ORDER
+#
+# find_candidates() returns the library in os.walk order and max_per_run is 1,
+# so a bare `run` converts whichever file the walk reached first. On
+# 2026-12-21 that was The Wild Robot, while the film somebody was actually
+# trying to watch -- LOTR 1978, the one VC-1 file in the library -- sat third
+# and would not have been reached for three runs and roughly eight hours of
+# encoding. Nothing was wrong with the tool; it was simply converting a
+# different film. --only narrows the scan to a title by substring and changes
+# nothing else: every gate, the Radarr bookkeeping, the verify and the swap
+# all still apply.
+# =============================================================================
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+FFMPEG = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
+FFPROBE = "/usr/lib/jellyfin-ffmpeg/ffprobe"
+JELLYFIN = "jellyfin"
+
+CFG = {
+    "enabled": {{ media_library.transcode.enabled | bool }},
+    "media_dir": {{ (media.data_dir ~ '/media') | to_json }},
+    "container_media_dir": "/data/media",
+    # WHERE THE ENCODE IS WRITTEN, AND WHY IT IS NOT NEXT TO THE FILM.
+    #
+    # jellyfin mounts the library READ-ONLY -- correctly: a media server has no
+    # business writing the library. So ffmpeg cannot create the .frey.part
+    # beside the original, and the first live run died instantly with
+    # "Error opening output ... Read-only file system". Its /transcodes mount is
+    # read-write and on the SAME filesystem as the library, so the encode lands
+    # there and is renamed into place once it verifies -- which keeps the swap
+    # two renames on one filesystem, the property the whole safety argument
+    # rests on. Jellyfin's own playback transcodes go to /config/cache, so
+    # nothing else writes here.
+    "staging_dir": {{ media_library.services.jellyfin.transcode_dir | to_json }},
+    "container_staging_dir": "/transcodes",
+    "roots": {{ media_library.transcode.roots | to_json }},
+    "reject_codecs": {{ media_library.transcode.reject_codecs | to_json }},
+    "max_bitrate_bps": {{ (media_library.transcode.max_bitrate_mbps | float * 1000000) | int }},
+    "max_height": {{ media_library.transcode.max_height | int }},
+    "min_size_bytes": {{ (media_library.transcode.min_size_mb | int) * 1024 * 1024 }},
+    "preset": {{ media_library.transcode.preset | to_json }},
+    "crf": {{ media_library.transcode.crf | int }},
+    "max_output_bps": {{ (media_library.transcode.max_output_mbps | float * 1000000) | int }},
+    "threads": {{ media_library.transcode.threads | int }},
+    "nice": {{ media_library.transcode.nice | int }},
+    "audio_codec": {{ media_library.transcode.audio_codec | to_json }},
+    "audio_bitrate": {{ media_library.transcode.audio_bitrate | to_json }},
+    "audio_max_channels": {{ media_library.transcode.audio_max_channels | int }},
+    "copy_subtitles": {{ media_library.transcode.copy_subtitles | bool }},
+    "max_load": {{ media_library.transcode.max_load | float }},
+    "max_temp_c": {{ media_library.transcode.max_temp_c | int }},
+    "min_free_bytes": {{ (media_library.transcode.min_free_gb | int) * 1024 * 1024 * 1024 }},
+    "max_per_run": {{ media_library.transcode.max_per_run | int }},
+    "duration_tolerance_s": {{ media_library.transcode.duration_tolerance_s | float }},
+    "unmonitor_in_radarr": {{ media_library.transcode.unmonitor_in_radarr | bool }},
+    "state_dir": {{ media_library.transcode.state_dir | to_json }},
+    "metric_dir": {{ (frey.base_dir ~ '/metrics/textfile') | to_json }},
+    "owner_uid": {{ media.user.uid | int }},
+    "owner_gid": {{ media.user.gid | int }},
+    "radarr_url": "http://127.0.0.1:7878",
+    "radarr_container": "radarr",
+    "env_file": {{ media_library.transcode.env_file | to_json }},
+}
+
+# Overridable only so the tests can point at a fixture tree and a stub docker.
+STATE_DIR = os.environ.get("FREY_TRANSCODE_STATE_DIR", CFG["state_dir"])
+MEDIA_DIR = os.environ.get("FREY_TRANSCODE_MEDIA_DIR", CFG["media_dir"])
+METRIC_DIR = os.environ.get("FREY_TRANSCODE_METRIC_DIR", CFG["metric_dir"])
+THERMAL = os.environ.get(
+    "FREY_TRANSCODE_THERMAL", "/sys/class/thermal/thermal_zone0/temp")
+
+MARKER = "frey-transcode"
+
+
+def log(msg):
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+    subprocess.run(["logger", "-t", "frey-transcode", "--", msg], check=False)
+
+
+def run(cmd, timeout=None):
+    """Returns (rc, stdout). Never raises on a non-zero exit."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+    except OSError as exc:
+        return 127, str(exc)
+
+
+# -----------------------------------------------------------------------------
+# Probing
+#
+# ffprobe lives inside the jellyfin container, so every probe is a docker exec.
+# Its JSON is written to a file inside the container and read back with
+# `docker cp` rather than through the exec's stdout: a docker exec pipe
+# truncates around 4 KB, intermittently, and a half-parsed probe would read as
+# "this file has no video stream".
+# -----------------------------------------------------------------------------
+
+def probe(container_path):
+    out_in_container = "/tmp/frey-transcode-probe.json"
+    rc, _ = run([
+        "docker", "exec", JELLYFIN, FFPROBE, "-v", "error",
+        "-print_format", "json", "-show_format", "-show_streams",
+        "-o", out_in_container, container_path,
+    ], timeout=180)
+    if rc != 0:
+        return None
+    local = os.path.join(STATE_DIR, "probe.json")
+    rc, _ = run(["docker", "cp",
+                 "%s:%s" % (JELLYFIN, out_in_container), local], timeout=60)
+    if rc != 0:
+        return None
+    try:
+        with open(local) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def summarise(info):
+    """Pull the few fields the candidate rule needs out of an ffprobe blob."""
+    if not info:
+        return None
+    fmt = info.get("format") or {}
+    streams = info.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video:
+        return None
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    try:
+        duration = float(fmt.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
+        bitrate = int(fmt.get("bit_rate") or 0)
+    except (TypeError, ValueError):
+        bitrate = 0
+    tags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
+    return {
+        "duration": duration,
+        "bitrate": bitrate,
+        "vcodec": (video.get("codec_name") or "").lower(),
+        "height": int(video.get("height") or 0),
+        "audio_streams": len(audio),
+        "max_channels": max([int(a.get("channels") or 0) for a in audio] or [0]),
+        "already_ours": MARKER in (tags.get("comment") or ""),
+    }
+
+
+# -----------------------------------------------------------------------------
+# Candidates
+# -----------------------------------------------------------------------------
+
+def container_path(host_path):
+    rel = os.path.relpath(host_path, MEDIA_DIR)
+    return os.path.join(CFG["container_media_dir"], rel)
+
+
+def stray_markers(directory):
+    """Leftovers from a crash mid-swap. Their presence means hands off."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    return [n for n in names if n.endswith(".frey-old") or n.endswith(".frey.part")]
+
+
+def find_candidates():
+    exts = (".mkv", ".mp4", ".m4v", ".avi", ".ts")
+    out = []
+    for root_name in CFG["roots"]:
+        root = os.path.join(MEDIA_DIR, root_name)
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in sorted(filenames):
+                if not name.lower().endswith(exts):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                if size < CFG["min_size_bytes"]:
+                    continue
+                info = summarise(probe(container_path(path)))
+                if not info:
+                    continue
+                reasons = []
+                if info["vcodec"] in CFG["reject_codecs"]:
+                    reasons.append("codec %s cannot be played here" % info["vcodec"])
+                if info["bitrate"] > CFG["max_bitrate_bps"]:
+                    reasons.append("%.1f Mbps is above the %.0f Mbps the AP carries"
+                                   % (info["bitrate"] / 1e6,
+                                      CFG["max_bitrate_bps"] / 1e6))
+                if not reasons:
+                    continue
+                if info["height"] > CFG["max_height"]:
+                    continue
+                out.append({"path": path, "size": size,
+                            "info": info, "reasons": reasons,
+                            "ours": info["already_ours"],
+                            "stray": stray_markers(dirpath)})
+    return out
+
+
+# A file we converted is never re-converted automatically -- that is what
+# stops an encode loop -- but it must not become INVISIBLE either. LOTR 1978
+# came out of a four-hour encode at 15.1 Mbps, still over the threshold that
+# selected it, and the old `already_ours: continue` meant nothing would ever
+# mention it again. These two split the list so `convertible` drives the work
+# and the gauge, and `over_budget` gets reported.
+
+def convertible(candidates):
+    return [c for c in candidates if not c["ours"]]
+
+
+def over_budget(candidates):
+    """Our own outputs that still exceed the bitrate the AP can carry."""
+    return [c for c in candidates
+            if c["ours"] and c["info"]["bitrate"] > CFG["max_bitrate_bps"]]
+
+
+def select(candidates, only):
+    """Narrow a scan to the title somebody is waiting for.
+
+    Matching is a case-insensitive substring of the path below the media
+    directory, so `--only 1978`, `--only "lord of the rings"` and
+    `--only "Lord of the Rings (1978)"` all reach the same film.
+
+    This filters the WORK, never the metrics: `frey_transcode_candidates` has
+    to keep counting the whole backlog, or one narrowed run would publish
+    "nothing left to convert" while two files still could not be streamed.
+    """
+    if not only:
+        return candidates
+    needle = only.lower()
+    return [c for c in candidates
+            if needle in os.path.relpath(c["path"], MEDIA_DIR).lower()]
+
+
+# -----------------------------------------------------------------------------
+# Gates
+#
+# A skipped run is the normal outcome of most of these. The encode is bounded
+# to two cores by the container's cgroup, so these guard against making an
+# already-bad moment worse rather than against the encode itself.
+# -----------------------------------------------------------------------------
+
+def jellyfin_busy():
+    """True when jellyfin is already running an ffmpeg that is not ours.
+
+    MATCH ON argv[0], NOT ON THE WHOLE LINE. The Jellyfin server itself runs as
+
+        /usr/bin/jellyfin --ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg
+
+    so any line containing the string "ffmpeg" is always present, and a
+    substring test made this gate permanently true -- the tool would never
+    have run once. Found 2026-12-08 on the first live `status`, against an
+    idle host with an empty transcode directory. The encoder's own path also
+    contains the directory `jellyfin-ffmpeg`, so even looking for
+    "jellyfin-ffmpeg/ffmpeg" would match ffprobe's path.
+
+    Only a process whose executable IS ffmpeg counts. Our own encode carries
+    the marker in its argv, which is how it is told apart -- without that the
+    tool would see itself and refuse to continue.
+    """
+    rc, out = run(["docker", "exec", JELLYFIN, "ps", "-eo", "args"], timeout=60)
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        argv0 = line.strip().split(" ", 1)[0]
+        if os.path.basename(argv0) != "ffmpeg":
+            continue
+        if MARKER in line:
+            continue
+        return True
+    return False
+
+
+def host_temp_c():
+    try:
+        with open(THERMAL) as fh:
+            return int(fh.read().strip()) / 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+def gates(candidate):
+    """Returns a list of reasons not to proceed. Empty means go."""
+    blocked = []
+    if not CFG["enabled"]:
+        blocked.append("disabled in the inventory")
+    rc, out = run(["docker", "inspect", "-f", "{{ '{{' }}.State.Running{{ '}}' }}",
+                   JELLYFIN], timeout=60)
+    if rc != 0 or "true" not in out:
+        blocked.append("the jellyfin container is not running, and it owns ffmpeg")
+    if jellyfin_busy():
+        blocked.append("jellyfin is already transcoding for somebody watching")
+    if not os.path.isdir(CFG["staging_dir"]):
+        blocked.append("the staging directory %s is missing, and the library "
+                       "is read-only inside jellyfin so there is nowhere else "
+                       "to write" % CFG["staging_dir"])
+    try:
+        load1 = os.getloadavg()[0]
+        if load1 > CFG["max_load"]:
+            blocked.append("load %.2f is above %.2f" % (load1, CFG["max_load"]))
+    except OSError:
+        pass
+    temp = host_temp_c()
+    if temp is not None and temp > CFG["max_temp_c"]:
+        blocked.append("SoC is %.1fC, above %dC" % (temp, CFG["max_temp_c"]))
+    if candidate:
+        if candidate["stray"]:
+            blocked.append("a previous run left %s beside this file; "
+                           "look at it before converting again"
+                           % ", ".join(candidate["stray"]))
+        try:
+            st = os.statvfs(os.path.dirname(candidate["path"]))
+            free = st.f_bavail * st.f_frsize
+            if free < CFG["min_free_bytes"]:
+                blocked.append("only %.1f GB free, want %.1f GB"
+                               % (free / 1e9, CFG["min_free_bytes"] / 1e9))
+        except OSError:
+            pass
+    return blocked
+
+
+# -----------------------------------------------------------------------------
+# Radarr bookkeeping
+#
+# Done BEFORE the encode. Radarr tracks these as Remux-1080p, which is at or
+# above the HD-1080p profile's cutoff; replacing the file with a ~4.5 Mbps
+# encode leaves it below that, and a monitored movie below cutoff is one RSS
+# run away from re-downloading the 28 GB original over a metered uplink.
+#
+# Every call goes through `docker exec radarr curl` because the host firewall
+# is default-deny from the Docker bridges and these ports are not published.
+# -----------------------------------------------------------------------------
+
+def radarr_key():
+    """Radarr's API key, from the environment or from the file systemd uses.
+
+    The systemd unit loads `env_file` as an EnvironmentFile, so a timer run
+    always has the key. A HUMAN running `frey-transcode run` -- which the
+    README presents as the normal way to use this -- does not, and every
+    Radarr call then returned None. That reported as "radarr: not tracked, or
+    unreachable", indistinguishable from a movie Radarr genuinely does not
+    know, and the run continued WITHOUT the unmonitor that safety property 4
+    is about. Caught 2026-12-21 against LOTR 1978, which happened to be
+    unmonitored already; a monitored title would have been one RSS run from
+    re-downloading the 22 GB original over a metered uplink.
+
+    So the file is the fallback, parsed as systemd parses it: KEY=VALUE, with
+    blanks and # comments skipped. Returns "" when there is no key anywhere,
+    which callers must treat as a refusal, not as an absent movie.
+    """
+    key = os.environ.get("FREY_RADARR_API_KEY", "")
+    if key:
+        return key
+    try:
+        with open(CFG["env_file"]) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, _, value = line.partition("=")
+                if name.strip() == "FREY_RADARR_API_KEY":
+                    return value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def radarr_api(method, path, payload=None):
+    key = radarr_key()
+    if not key:
+        return None
+    url = CFG["radarr_url"] + path
+    cmd = ["docker", "exec"]
+    if payload is not None:
+        cmd += ["-i"]
+    cmd += [CFG["radarr_container"], "curl", "-sS", "-m", "60",
+            "-X", method, "-H", "X-Api-Key: " + key]
+    if payload is not None:
+        cmd += ["-H", "Content-Type: application/json", "--data-binary", "@-"]
+    cmd += [url]
+    body = json.dumps(payload) if payload is not None else None
+    try:
+        p = subprocess.run(cmd, input=body, capture_output=True,
+                           text=True, timeout=120)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if p.returncode != 0:
+        return None
+    if not (p.stdout or "").strip():
+        return {}
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
+
+
+def radarr_movie_for(path):
+    movies = radarr_api("GET", "/api/v3/movie")
+    if not isinstance(movies, list):
+        return None
+    want = os.path.basename(path)
+    for m in movies:
+        mf = m.get("movieFile") or {}
+        if os.path.basename(mf.get("relativePath") or "") == want:
+            return m
+        if os.path.basename(mf.get("path") or "") == want:
+            return m
+    return None
+
+
+def radarr_unmonitor(movie):
+    if not movie.get("monitored"):
+        return True
+    body = dict(movie)
+    body["monitored"] = False
+    res = radarr_api("PUT", "/api/v3/movie/%d" % int(movie["id"]), body)
+    if res is None:
+        return False
+    check = radarr_api("GET", "/api/v3/movie/%d" % int(movie["id"]))
+    return isinstance(check, dict) and check.get("monitored") is False
+
+
+def radarr_rescan(movie):
+    # RescanMovie reads the disk only. RefreshMovie would reach TMDB, which is
+    # exactly the wrong dependency for a tool whose whole point is working
+    # with no uplink.
+    radarr_api("POST", "/api/v3/command",
+               {"name": "RescanMovie", "movieIds": [int(movie["id"])]})
+
+
+# -----------------------------------------------------------------------------
+# Encoding
+# -----------------------------------------------------------------------------
+
+def encode_cmd(src_container, dst_container, info):
+    channels = min(info["max_channels"] or 2, CFG["audio_max_channels"])
+    cmd = [
+        "docker", "exec", JELLYFIN,
+        "nice", "-n", str(CFG["nice"]), "ionice", "-c", "3",
+        FFMPEG, "-nostdin", "-loglevel", "error", "-y",
+        "-i", src_container,
+        "-map", "0:v:0", "-map", "0:a",
+    ]
+    if CFG["copy_subtitles"]:
+        cmd += ["-map", "0:s?"]
+    cmd += [
+        "-c:v", "libx264", "-preset", CFG["preset"], "-crf", str(CFG["crf"]),
+        "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
+        "-threads", str(CFG["threads"]),
+    ]
+    # VBV. Half the candidate rule is "this bitrate is above what the AP
+    # carries", and CRF promises nothing about bitrate: LOTR 1978 left CRF 20
+    # at 15.1 Mbps, having been selected for being over 15. Without this the
+    # tool can spend four hours and fix only the codec.
+    if CFG["max_output_bps"] > 0:
+        cmd += ["-maxrate", str(CFG["max_output_bps"]),
+                "-bufsize", str(CFG["max_output_bps"] * 2)]
+    cmd += [
+        "-c:a", CFG["audio_codec"], "-b:a", CFG["audio_bitrate"],
+        "-ac", str(channels),
+    ]
+    if CFG["copy_subtitles"]:
+        cmd += ["-c:s", "copy"]
+    # The marker is what tells our own ffmpeg apart from a playback transcode
+    # in the busy gate, and what stops a converted file being re-converted.
+    cmd += ["-metadata", "comment=%s %s crf%d maxrate%d"
+            % (MARKER, time.strftime("%Y-%m-%d"), CFG["crf"],
+               CFG["max_output_bps"]),
+            "-f", "matroska", dst_container]
+    return cmd
+
+
+def verify(dst_host, src_info, dst_container=None):
+    """Everything that must be true before an original may be deleted.
+
+    `dst_container` is passed while the output is still in the staging
+    directory, whose host path is not under the media tree and so cannot be
+    mapped by container_path().
+    """
+    try:
+        if os.path.getsize(dst_host) <= 0:
+            return "output is empty"
+    except OSError:
+        return "output is missing"
+    info = summarise(probe(dst_container or container_path(dst_host)))
+    if not info:
+        return "output does not probe as a video file"
+    if info["vcodec"] != "h264":
+        return "output video is %s, expected h264" % (info["vcodec"] or "none")
+    if info["audio_streams"] < 1:
+        return "output has no audio"
+    drift = abs(info["duration"] - src_info["duration"])
+    if drift > CFG["duration_tolerance_s"]:
+        return ("output is %.1fs from the source duration, over the %.1fs "
+                "tolerance -- a truncated encode"
+                % (drift, CFG["duration_tolerance_s"]))
+    return None
+
+
+def convert(candidate, dry_run):
+    path = candidate["path"]
+    info = candidate["info"]
+    directory = os.path.dirname(path)
+    base = os.path.basename(path)
+    part_host = os.path.join(directory, base + ".frey.part")
+    old_host = os.path.join(directory, base + ".frey-old")
+    staged_host = os.path.join(CFG["staging_dir"], base + ".frey.part")
+    staged_container = os.path.join(CFG["container_staging_dir"],
+                                    base + ".frey.part")
+
+    # Was a hardcoded 5 Mbps, which is what made 15.1 Mbps a surprise. With
+    # VBV the ceiling is a real upper bound, so quote that.
+    est_bps = CFG["max_output_bps"] or 5000000
+    est_mb = (info["duration"] * est_bps / 8) / 1e6
+    log("candidate %s" % base)
+    for r in candidate["reasons"]:
+        log("  reason: %s" % r)
+    log("  %.1f GB, %.0f min, %s, %.1f Mbps -> at most ~%.1f GB "
+        "(crf %d capped at %.1f Mbps)"
+        % (candidate["size"] / 1e9, info["duration"] / 60, info["vcodec"],
+           info["bitrate"] / 1e6, est_mb / 1000, CFG["crf"], est_bps / 1e6))
+
+    movie = None
+    if CFG["unmonitor_in_radarr"]:
+        if not radarr_key():
+            log("  REFUSED: no Radarr API key in the environment or %s, so the "
+                "unmonitor cannot be done or even checked. Not starting the "
+                "encode." % CFG["env_file"])
+            return "radarr-refused"
+        movie = radarr_movie_for(path)
+        if movie is None:
+            log("  radarr: not tracked, or unreachable - nothing to unmonitor")
+        elif dry_run:
+            log("  radarr: would unmonitor '%s' (id %s)"
+                % (movie.get("title"), movie.get("id")))
+        elif not radarr_unmonitor(movie):
+            log("  REFUSED: could not unmonitor in radarr, so a later RSS run "
+                "could re-download the original. Not starting the encode.")
+            return "radarr-refused"
+
+    if dry_run:
+        log("  dry run: would encode to %s, verify, swap, delete the original"
+            % os.path.basename(part_host))
+        return "dry-run"
+
+    started = time.time()
+    cmd = encode_cmd(container_path(path), staged_container, info)
+    log("  encoding (2 cores, nice %d) into %s ..."
+        % (CFG["nice"], CFG["staging_dir"]))
+    rc, out = run(cmd)
+    if rc != 0:
+        log("  encode failed rc=%d: %s" % (rc, out.strip()[:400]))
+        if os.path.exists(staged_host):
+            os.unlink(staged_host)
+        return "encode-failed"
+
+    problem = verify(staged_host, info, staged_container)
+    if problem:
+        log("  REFUSED to swap: %s" % problem)
+        os.unlink(staged_host)
+        return "verify-failed"
+
+    # Same filesystem, so this is a rename and not a 5 GB copy. Only now does
+    # anything appear beside the film, which keeps the leftover check honest.
+    try:
+        os.rename(staged_host, part_host)
+    except OSError as exc:
+        log("  could not move the verified encode into the library (%s)" % exc)
+        os.unlink(staged_host)
+        return "stage-failed"
+
+    new_size = os.path.getsize(part_host)
+    try:
+        os.chown(part_host, CFG["owner_uid"], CFG["owner_gid"])
+        os.chmod(part_host, 0o664)
+    except OSError as exc:
+        log("  could not set ownership on the new file (%s); swapping anyway "
+            "would leave a file the containers cannot read" % exc)
+        os.unlink(part_host)
+        return "chown-failed"
+
+    # Rename-based swap on one filesystem. A crash between these two renames
+    # leaves a visible .frey-old, which the candidate scan then refuses to
+    # touch until somebody has looked at it.
+    os.rename(path, old_host)
+    os.rename(part_host, path)
+    problem = verify(path, info)
+    if problem:
+        log("  swapped file does not verify (%s); putting the original back"
+            % problem)
+        os.rename(path, part_host)
+        os.rename(old_host, path)
+        os.unlink(part_host)
+        return "verify-failed"
+
+    if movie is not None:
+        radarr_rescan(movie)
+    os.unlink(old_host)
+
+    elapsed = time.time() - started
+    sidecar = os.path.join(directory, ".frey-transcode.json")
+    record = {
+        "file": base,
+        "converted": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "source": {"codec": info["vcodec"], "bitrate": info["bitrate"],
+                   "bytes": candidate["size"]},
+        "output": {"codec": "h264", "bytes": new_size,
+                   "crf": CFG["crf"], "preset": CFG["preset"]},
+        "saved_bytes": candidate["size"] - new_size,
+        "encode_seconds": int(elapsed),
+    }
+    try:
+        with open(sidecar, "w") as fh:
+            json.dump(record, fh, indent=2)
+        os.chown(sidecar, CFG["owner_uid"], CFG["owner_gid"])
+    except OSError:
+        pass
+    log("  done in %.0f min: %.1f GB -> %.1f GB (saved %.1f GB), %.2fx realtime"
+        % (elapsed / 60, candidate["size"] / 1e9, new_size / 1e9,
+           (candidate["size"] - new_size) / 1e9,
+           info["duration"] / elapsed if elapsed else 0))
+    return "converted"
+
+
+# -----------------------------------------------------------------------------
+# Metrics
+# -----------------------------------------------------------------------------
+
+def emit_metrics(candidates, results, stale=None):
+    if not os.path.isdir(METRIC_DIR):
+        return
+    saved = 0
+    state_file = os.path.join(STATE_DIR, "saved_bytes")
+    try:
+        with open(state_file) as fh:
+            saved = int(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        saved = 0
+    for r in results:
+        if r.get("result") == "converted":
+            saved += r.get("saved", 0)
+    try:
+        with open(state_file, "w") as fh:
+            fh.write(str(saved))
+    except OSError:
+        pass
+    pending = sum(1 for c in candidates
+                  if not any(r["path"] == c["path"]
+                             and r.get("result") == "converted" for r in results))
+    path = os.path.join(METRIC_DIR, "media_transcode.prom")
+    lines = [
+        "# HELP frey_transcode_candidates Files that cannot be streamed as they are.",
+        "# TYPE frey_transcode_candidates gauge",
+        "frey_transcode_candidates %d" % pending,
+        "# HELP frey_transcode_saved_bytes_total Bytes reclaimed by re-encoding.",
+        "# TYPE frey_transcode_saved_bytes_total counter",
+        "frey_transcode_saved_bytes_total %d" % saved,
+        "# HELP frey_transcode_last_run_timestamp_seconds When this last ran.",
+        "# TYPE frey_transcode_last_run_timestamp_seconds gauge",
+        "frey_transcode_last_run_timestamp_seconds %d" % int(time.time()),
+    ]
+    failed = sum(1 for r in results
+                 if r.get("result") not in ("converted", "dry-run", None))
+    lines += [
+        "# HELP frey_transcode_failures Conversions that did not complete on the last run.",
+        "# TYPE frey_transcode_failures gauge",
+        "frey_transcode_failures %d" % failed,
+        # Our own outputs that still exceed what the AP carries. A CRF encode
+        # promises nothing about bitrate, so a conversion can fix the codec
+        # and leave this at 1 -- which is exactly what LOTR 1978 did.
+        "# HELP frey_transcode_over_budget Converted files still above the bitrate the AP carries.",
+        "# TYPE frey_transcode_over_budget gauge",
+        "frey_transcode_over_budget %d" % len(stale or []),
+    ]
+    try:
+        with open(path + ".tmp", "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.rename(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+# -----------------------------------------------------------------------------
+# Entry points
+# -----------------------------------------------------------------------------
+
+def cmd_status(only=None, force=False):
+    found = find_candidates()
+    scanned = found if force else convertible(found)
+    candidates = select(scanned, only)
+    if only and not candidates:
+        print("nothing below %s matches --only %r (%d candidate(s) in total)"
+              % ("/".join(CFG["roots"]), only, len(scanned)))
+        emit_metrics(scanned, [])
+        return 1
+    if not candidates:
+        print("no candidates: every file in %s streams as it is"
+              % ", ".join(CFG["roots"]))
+    total_now = total_est = 0
+    for c in candidates:
+        i = c["info"]
+        est = i["duration"] * 5.0 * 1e6 / 8
+        total_now += c["size"]
+        total_est += est
+        print("%-50s %6.1f GB  %5.1f Mbps  %-5s -> ~%.1f GB"
+              % (os.path.basename(c["path"])[:50], c["size"] / 1e9,
+                 i["bitrate"] / 1e6, i["vcodec"], est / 1e9))
+        for r in c["reasons"]:
+            print("    %s" % r)
+        for s in c["stray"]:
+            print("    WARNING: leftover %s - will not convert until removed" % s)
+    if candidates:
+        print("\n%d candidate(s): %.1f GB now, ~%.1f GB after"
+              % (len(candidates), total_now / 1e9, total_est / 1e9))
+    stale = select(over_budget(found), only)
+    if stale and not force:
+        print("\nalready converted, and STILL over %.0f Mbps:"
+              % (CFG["max_bitrate_bps"] / 1e6))
+        for c in stale:
+            print("  %-50s %5.1f Mbps"
+                  % (os.path.basename(c["path"])[:50],
+                     c["info"]["bitrate"] / 1e6))
+        print("  these are not re-converted on their own; `run --force --only "
+              "<text>` does it")
+    blocked = gates(None)
+    print("\ngates: %s" % ("clear" if not blocked else "; ".join(blocked)))
+    emit_metrics(convertible(found), [], over_budget(found))
+    return 0
+
+
+def cmd_run(dry_run, only=None, force=False):
+    found = find_candidates()
+    scanned = found if force else convertible(found)
+    candidates = select(scanned, only)
+    if only and not candidates:
+        log("nothing matches --only %r; refusing to convert something else"
+            % only)
+        emit_metrics(scanned, [])
+        return 1
+    if not candidates:
+        log("no candidates")
+        emit_metrics(scanned, [])
+        return 0
+    results = []
+    done = 0
+    for c in candidates:
+        if done >= CFG["max_per_run"]:
+            log("stopping at max_per_run=%d; %d candidate(s) left for the next run"
+                % (CFG["max_per_run"], len(candidates) - done))
+            break
+        blocked = gates(c)
+        if blocked:
+            log("skipping %s: %s" % (os.path.basename(c["path"]),
+                                     "; ".join(blocked)))
+            results.append({"path": c["path"], "result": "skipped"})
+            continue
+        before = c["size"]
+        result = convert(c, dry_run)
+        saved = 0
+        if result == "converted":
+            try:
+                saved = before - os.path.getsize(c["path"])
+            except OSError:
+                saved = 0
+            done += 1
+        results.append({"path": c["path"], "result": result, "saved": saved})
+    after = find_candidates() if not dry_run else found
+    emit_metrics(convertible(after), results, over_budget(after))
+    return 0 if all(r.get("result") in ("converted", "dry-run", "skipped")
+                    for r in results) else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="frey-transcode")
+    ap.add_argument("action", choices=["status", "run"], nargs="?",
+                    default="status")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="decide everything, change nothing")
+    ap.add_argument("--force", action="store_true",
+                    help="also consider files this tool already converted; "
+                         "needed to re-encode one whose bitrate still exceeds "
+                         "the link budget")
+    ap.add_argument("--only", metavar="TEXT", default=None,
+                    help="only consider candidates whose path contains TEXT, "
+                         "case-insensitively; everything else is left for a "
+                         "later run")
+    args = ap.parse_args()
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if args.action == "status":
+        return cmd_status(args.only, args.force)
+
+    # One at a time, forever. Two encodes would both be inside the jellyfin
+    # container's 2-core cap and would each take twice as long for no gain.
+    lock_path = {{ media_library.transcode.lock_file | to_json }}
+    lock = open(lock_path, "w")
+    try:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (ImportError, OSError):
+        log("another frey-transcode run holds the lock; nothing to do")
+        return 0
+    try:
+        return cmd_run(args.dry_run, args.only, args.force)
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

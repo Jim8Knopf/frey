@@ -1363,6 +1363,41 @@ media_acquisition:
   # media_language_require_one in group_vars/all/media.yml. Everything else in
   # this block is a knob you should not normally need.
   # ---------------------------------------------------------------------------
+  # ----------------------------------------------------------------------------
+  # SUBTITLES (Bazarr)
+  #
+  # Bazarr ran for seven weeks fetching nothing, because it shipped with no
+  # providers enabled and its own seed template said picking them was a
+  # "one-time step" to do by hand. It was never done. These two keys are plain
+  # config.yaml values, so they converge like anything else -- see
+  # tasks/configure/bazarr.yml.
+  # ----------------------------------------------------------------------------
+  subtitles:
+    # Providers that need NO account, API key or user-agent string, verified
+    # against this Bazarr (1.6.2) on 2026-12-21 -- all three report
+    # `status: Good` and subtitlecat actually delivered.
+    #
+    # Deliberately NOT here: subf2m ('User-agent config missing') and
+    # subsource ('Api_key must be specified'). Both throttle themselves for
+    # TWELVE HOURS on a ConfigurationError, so enabling one you cannot
+    # configure is worse than leaving it out -- it fills the log and the
+    # provider list with permanent failures. opensubtitles.com is the best
+    # source by far and wants only a free account; add `opensubtitlescom`
+    # here once its credentials are in the vault.
+    providers:
+      - subtitlecat
+      - yifysubtitles
+      - bsplayer
+    # Treat PGS and VobSub tracks inside a file as NOT being subtitles.
+    #
+    # They are pictures. Jellyfin can only show them by burning them into the
+    # video, which is a full re-encode, and this Pi has no video encoder -- so
+    # selecting one turns a direct play into the 0.886x-realtime stall that
+    # `frey-transcode` exists to eliminate. Left false, Bazarr counts them as
+    # present, reports nothing missing, and never fetches the text subtitle
+    # that would have streamed for free.
+    ignore_image_subs: true
+
   languages:
     # Ordered, best first. One custom format per entry, named
     # "Language: <language>", matching on the app's own language id.
