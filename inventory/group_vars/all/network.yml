@@ -10,11 +10,29 @@ network_gateway:
     # Full knobs in roles/network_gateway/defaults/main.yml.
     autojoin_open:
       enabled: true
-      # Try even very weak open networks and retry failed associations soon.
-      min_signal: 0
-      failure_backoff_seconds: 120
-      # Slow or filtered internet can fail connectivity checks: stay joined.
-      unusable_grace_seconds: 0
+      # Everything below is the role default, spelled out because each one
+      # was previously overridden in a way that broke the uplink, and the
+      # reasons are worth keeping next to the values.
+      #
+      # min_signal 0 meant every open AP in range was a candidate, so the
+      # radio was spent associating with a router's config SSID at signal 7
+      # and 10. nmcli SIGNAL is 0-100: below ~35 an association tends to
+      # succeed and then carry no traffic, which is worse than staying down
+      # because it looks connected.
+      min_signal: 35
+      # 120 was exactly interval_seconds, so a failed network was retried on
+      # the very next run forever: 230 attempts against one dead vehicle AP
+      # over 15h15m (2026-12-18 18:20 to 12-19 09:36) with the radio unable
+      # to reach anything else. The role now asserts backoff > interval.
+      failure_backoff_seconds: 1800
+      # 0 disabled abandonment entirely, which is how the Pi joined an open
+      # guest network at 14:23 and held it, dead, until the van drove away -
+      # unplugging the adapter was the only recovery left. The worry behind
+      # that 0 ("slow internet fails the connectivity check") is already
+      # handled: the script abandons only on an explicit limited/none
+      # verdict sustained unbroken across the whole window, and never
+      # abandons a captive portal or an unknown verdict.
+      unusable_grace_seconds: 900
       ssid_denylist: []
     portal:
       enabled: true

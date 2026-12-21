@@ -129,7 +129,7 @@ GITHUB = {
     "audiobookshelf": "advplyr/audiobookshelf",
     "readmeabook": "kikootwo/ReadMeABook",
     "seerr": "seerr-team/seerr",
-    "maintainerr": "jorenn92/Maintainerr",
+    "maintainerr": "Maintainerr/Maintainerr",
     "jellystat": "CyferShepard/Jellystat",
     "recyclarr": "recyclarr/recyclarr",
     "cleanuparr": "Cleanuparr/Cleanuparr",

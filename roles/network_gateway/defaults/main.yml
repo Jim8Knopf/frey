@@ -61,13 +61,48 @@ network_gateway:
       min_signal: 35
       # How long a network that refused us is skipped, so one broken but
       # strong AP cannot keep winning on signal and pinning the uplink down.
+      #
+      # MUST be larger than `interval_seconds`, and the role asserts it. Set
+      # equal to the interval the backoff suppresses NOTHING: the marker
+      # expires exactly as the next run starts, so the same dead AP is
+      # re-attempted every single run. That is not hypothetical - with both
+      # at 120 the van spent 15h15m re-attempting one dead vehicle AP
+      # (MiWAY-b002472050bf, 230 attempts, 2026-12-18 18:20 to 12-19 09:36)
+      # and could reach nothing else while it did.
       failure_backoff_seconds: 1800
+      # Consecutive failures for the same SSID double the skip window, up to
+      # this cap. A long base backoff still retries a permanently dead AP
+      # forever; doubling walks it out to hours within a few attempts while
+      # leaving a network that failed once to be retried promptly. The count
+      # is reset by a successful join.
+      failure_backoff_max_seconds: 21600
       # Cap on remembered open profiles; oldest-used are pruned first.
       max_profiles: 20
       # SSIDs never to join. FreyHub's own SSID is always excluded.
       # Worth listing: pay-walled chains, and anything that associates
       # happily but never routes.
       ssid_denylist: []
+      # Glob patterns, matched case-insensitively against the whole SSID.
+      # These are the open networks that are not networks at all: an
+      # appliance, a printer or a TV broadcasting its own onboarding AP.
+      # They are frequently the STRONGEST open signal around - a TV in the
+      # next room beats a cafe down the street - so without this they win
+      # the selector outright and the radio is spent associating with an
+      # air conditioner. Every one below was actually selected in the van.
+      # Keep them device-class specific: a pattern that over-matches
+      # silently blocks a real uplink and nothing reports it.
+      ssid_deny_patterns:
+        - 'DIRECT-*'          # Wi-Fi Direct: printers, TVs, cameras
+        - 'midea_*'           # Midea air conditioners
+        - 'Wabco_TEBS_*'      # trailer brake telematics
+        - 'CHORUSCONFIG'      # Chorus NZ router in config mode
+        - '*.v,'              # TV broadcast suffix seen on two sets
+        - 'HP-Print-*'
+        - 'Canon_ij_*'
+        - 'EPSON*'
+        - 'BRAVIA*'
+        - 'Chromecast*'
+        - '*_Setup'
       state_dir: /var/lib/frey/uplink-autojoin
 
     # -------------------------------------------------------------
