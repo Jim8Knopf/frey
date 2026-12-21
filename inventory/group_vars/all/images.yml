@@ -64,18 +64,28 @@ media_versions:
   #     `if(a.size>1||0===a.size&&null===m)return!1;` still never compares the
   #     release's volume to the one requested, so the guard is still needed -
   #     upstream's 1.4.0 fix is to works MERGING, a different thing
-  #   - patchWorks has no anchor at all: edition grouping moved out of
-  #     works_service into shared module 33614, which Next.js inlines into
-  #     42 of the 2,271 chunks rather than one. That is the whole cost of the
-  #     upgrade, and it needs a decision first: 1.4.0 keeps volumes apart by
-  #     title+narrator+runtime, but whether it keeps German and English
-  #     editions apart - which is all patchWorks ever did - is unverified.
-  #     If it does, patchWorks is deleted rather than ported.
+  #   - patchWorks has no anchor at all. Edition grouping left works_service
+  #     for shared module 33614, and 1.4.0 no longer groups by a string key at
+  #     all: it decides pairwise in a predicate that returns "these are
+  #     different books". Read in full, that predicate compares series,
+  #     seriesPart, a "<prefix> Book N" form and a trailing number - and
+  #     NEVER language. So 1.4.0 does NOT keep German and English editions
+  #     apart and patchWorks is still needed; that question is answered.
   #
-  # So the bump waits on that one answer, measured against a 1.4.0 container
-  # holding this library's German titles. Bumping before then either fails the
-  # build closed or ships 1.4.0 with no volume guard, which is the wrong-book
-  # bug this repo already fixed once. See roles/media_library/README.md.
+  # The obstacle is no longer what to patch but where. The patch itself gets
+  # SIMPLER - one clause added to the predicate instead of appending to a
+  # grouping key - but turbopack inlines that module into 37 of the 2,271
+  # chunks, each minified with its own identifiers: the same clause appears in
+  # 8 spellings (r,i / t,n / t,s / t,i / i,r / r,n / n,t / t,r). One exact
+  # string cannot match them, and this file's whole guarantee is exact strings
+  # plus a pinned digest, failing closed. Covering 37 copies means 37 anchors
+  # and 37 digests, or a regex - which gives that guarantee up.
+  #
+  # So the bump is a real piece of work, not a version change, and it is worth
+  # doing for the two fixes above. Bumping before it either fails the build
+  # closed on the first digest or ships 1.4.0 with no volume guard, which is
+  # the wrong-book bug this repo already fixed once.
+  # See roles/media_library/README.md.
   readmeabook: "1.2.13"
   maintainerr: "3.33.0"
   jellystat: "1.1.12"

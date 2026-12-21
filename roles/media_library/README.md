@@ -94,7 +94,7 @@ Pi, 2026-12-22:
 | --- | --- | --- |
 | patch anchors found | 5 of 5 | **0 of 5** — re-minified from scratch |
 | chunk filenames | — | **unchanged**, so each patch's home is known |
-| chunks holding edition grouping | 1 | **42** of 2,271 |
+| copies of the edition-grouping code | 1 | **37** of 2,271, in **8** identifier spellings |
 
 Three of the five re-derive cheaply, because only identifiers moved
 (`b`→`m`, `er`→`es`, `Y`→`et`, `s`→`i`, `i`→`n`). Worth knowing before anyone
@@ -110,16 +110,33 @@ which still never compares the release's volume to the requested one. 1.4.0's
 *merging* — a different code path — so the guard above is still load-bearing,
 and shipping 1.4.0 without it reintroduces the wrong-book bug in full.
 
-`patchWorks` is the one that costs. Edition grouping left `works_service` for
-shared module `33614`, which Next.js inlines into 42 route bundles instead of
-one, so the single-file, single-digest patch has no equivalent. **Answer this
-before porting it:** 1.4.0 groups by title, narrator and runtime and keeps
-volumes apart — does it also keep German and English editions apart? That
-separation is all `patchWorks` ever did. If 1.4.0 does it unaided, delete the
-patch instead of porting it; if not, 42 chunks need the language component in
-their grouping key. Test it against a 1.4.0 container holding this library's
-German titles — the overrides in `media_readmeabook_author_languages` name
-them — rather than reasoning from the release notes.
+`patchWorks` is the one that costs, and the question of whether it is still
+needed is **answered: yes.** Edition grouping left `works_service` for shared
+module `33614`, and 1.4.0 no longer builds a grouping *key* at all — it decides
+pairwise, in a predicate that returns "these two are different books". Read in
+full, that predicate compares the series (by ASIN or normalised name), the
+parsed `seriesPart`, a `<prefix> Book N` form in the title or subtitle, and a
+trailing number — and **never the language**. So 1.4.0 does not keep German and
+English editions apart on its own, and deleting the patch would merge them.
+
+The obstacle is no longer *what* to patch but *where*. The patch itself gets
+simpler — one clause added to that predicate, rather than appending a language
+component to a key — but turbopack inlines the module into **37** of the 2,271
+chunks, and each copy is minified with its own identifiers. The same clause
+occurs in eight spellings:
+
+```
+if(void 0!==r&&void 0!==i&&r!==i)return!0}if("heal"===r)return!1;
+if(void 0!==t&&void 0!==n&&t!==n)return!0}if("heal"===t)return!1;
+if(void 0!==t&&void 0!==s&&t!==s)return!0}if("heal"===t)return!1;
+   ... and five more (t,i / i,r / r,n / n,t / t,r)
+```
+
+One exact string cannot match 37 copies, and exact strings plus a pinned digest
+that fails closed is this patch file's entire safety property — the reason an
+unreviewed upstream change cannot slip through. Covering them means 37 anchors
+and 37 digests, or a regex that gives the property up. Decide that trade
+deliberately; it is the whole cost of the upgrade.
 | Maintainerr | `maintainerr.frey` | Rule-based library cleanup |
 | Jellystat | `jellystat.frey` | Playback statistics |
 
