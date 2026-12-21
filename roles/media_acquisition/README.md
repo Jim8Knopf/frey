@@ -1019,8 +1019,11 @@ tunnel it answers immediately. The exit blackholes it.
 
 Every probe in this file said `healthy`, `verdict: ok`, `failing streak 0`
 throughout, and the entire audiobook pipeline had been dead for a fortnight
-behind that verdict — AudioBookBay is the only indexer of the seven that
-carries this library's titles, so losing it loses everything. Worse, each
+behind that verdict. AudioBookBay is not quite the only audiobook indexer, but
+it is effectively the whole supply: of the 76 grabs ReadMeABook has ever
+recorded, **72 came from AudioBookBay**, three from 1337x, one from Knaben and
+none from the other four. So losing it loses essentially everything, and the
+three indexers that answer promptly answer with nothing. Worse, each
 hanging search is recorded by Prowlarr as an indexer failure, and Prowlarr
 stamps `disabledTill` at failure + 24 h on **every** retry, so the ban never
 expires while anything keeps asking. See "the backfill never searches a banned
