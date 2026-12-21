@@ -6,11 +6,16 @@
   Bazarr is configured by a plain YAML file, so its Sonarr and Radarr
   connections are set here rather than through an API.
 
-  SCOPE, honestly: subtitle language profiles and provider credentials live in
-  Bazarr's database, not in this file, so they cannot be seeded from Ansible.
-  Pick your providers and attach the {{ media.languages.primary }}/{{ media.languages.secondary }}
-  language profile on first visit to bazarr.{{ frey.local_domain }}; that is a
-  one-time step and is listed in docs/MEDIA.md.
+  SCOPE. Language PROFILES, and attaching one to a title, are database state
+  and are not seeded here. Providers are NOT: `general.enabled_providers` and
+  the ignore-flags for picture subtitles are plain keys in this file, and they
+  are converged through Bazarr's API by tasks/configure/bazarr.yml.
+
+  This comment used to say the providers could not be seeded either, and that
+  picking them was "a one-time step on first visit". Nobody visited. Bazarr
+  ran from 2026-10-27 to 2026-12-21 with `enabled_providers: []`, fetching
+  nothing, entirely healthy. A manual step recorded in a comment is a step
+  that does not happen.
 
   This file is written only when absent, so Bazarr owns it from then on and
   Ansible will not clobber settings you change in the UI.

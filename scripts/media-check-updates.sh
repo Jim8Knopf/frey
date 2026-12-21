@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
-# media-check-updates.sh - compare pinned media image versions against upstream
+# media-check-updates.sh - compare pinned image versions against upstream
 # =============================================================================
 #
 # Reads every pinned tag in inventory/group_vars/all/images.yml and reports what
 # has moved upstream, so updating is "read this list, edit that one file"
 # instead of hunting through roles and registries.
 #
-# The media stack is most of the list and gives the script its name, but the
-# core, identity and monitoring pins are checked too - an image nobody checks is
-# an image that silently rots, and those three groups hold the proxy, the login
-# page and the alerting that tells you anything is wrong at all.
+# The media stack gives the script its name, but the core, identity and
+# monitoring pins are checked too.
 #
 # Nothing is changed. The output is advice.
 #
@@ -23,12 +21,8 @@
 #
 # Needs internet, obviously. Run it before you leave a place that has some.
 #
-# Most upstreams here are GitHub releases, and anonymous GitHub allows 60 API
-# calls an hour per address - enough for roughly two runs. Export GITHUB_TOKEN
-# (or GH_TOKEN) with no scopes at all to get 5000 instead; the script picks it
-# up automatically. Without one, a second run in the same hour reports most
-# images as rate-limited rather than as up to date, which is why that case is
-# named in the output instead of being folded into "could not check".
+# Anonymous GitHub allows 60 API calls an hour, about two runs. Export
+# GITHUB_TOKEN (or GH_TOKEN, no scopes needed) for 5000; this picks it up.
 #
 set -uo pipefail
 
@@ -55,8 +49,8 @@ except ImportError:
 
 doc = yaml.safe_load(open(sys.argv[1])) or {}
 
-# group label -> {name: pinned tag}. The flat top-level pins are collected into
-# a group of their own so every pin in the file lands in exactly one section.
+# group label -> {name: pinned tag}. The flat top-level pins become a group of
+# their own so every pin in the file lands in exactly one section.
 GROUPS = [
     ("core", {
         "traefik": doc.get("traefik_version"),
@@ -78,14 +72,13 @@ if not any(pins for _, pins in GROUPS):
 
 import os
 
-# A token is optional and needs no scopes - it only raises the rate limit.
 GH_HEADERS = {"User-Agent": "frey-image-check"}
 _gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
 if _gh_token:
     GH_HEADERS["Authorization"] = "Bearer " + _gh_token
 
-# Set once a GitHub call comes back rate-limited, so the summary can say so
-# rather than letting every remaining row read as a network failure.
+# Set when a call is rate-limited, so the summary can say so rather than letting
+# every remaining row read as a network failure.
 rate_limited = False
 
 
@@ -114,8 +107,7 @@ def gh_latest(repo):
             f"https://api.github.com/repos/{repo}/releases/latest", GH_HEADERS
         ).get("tag_name")
     except urllib.error.HTTPError as exc:
-        # GitHub answers an exhausted limit with 403 (or 429), not with a 4xx
-        # that mentions the repository. Remember it; the row still reads "?".
+        # An exhausted limit comes back as 403 or 429, not as a 404.
         if exc.code in (403, 429):
             rate_limited = True
         return None
@@ -126,9 +118,8 @@ def gh_latest(repo):
 def hub_latest_date(repo, suffix):
     """Newest YYYY-MM-DD<suffix> tag on Docker Hub.
 
-    LLDAP is pinned to a dated build rather than to a release tag, so comparing
-    it against the latest GitHub release reports a permanent, meaningless
-    difference. The dated tags are the channel; the newest one is the answer.
+    A dated pin compared against the latest GitHub release reports a permanent,
+    meaningless difference. The dated tags are the channel.
     """
     try:
         data = get_json(
@@ -219,7 +210,7 @@ GITHUB = {
     "audiobookshelf": "advplyr/audiobookshelf",
     "readmeabook": "kikootwo/ReadMeABook",
     "seerr": "seerr-team/seerr",
-    "maintainerr": "jorenn92/Maintainerr",
+    "maintainerr": "Maintainerr/Maintainerr",
     "jellystat": "CyferShepard/Jellystat",
     "recyclarr": "recyclarr/recyclarr",
     "cleanuparr": "Cleanuparr/Cleanuparr",
@@ -235,13 +226,11 @@ HUB = {
     "dnsmasq": "dockurr/dnsmasq",
     "local_ai_hermes": "nousresearch/hermes-agent",
 }
-# pin name -> (Docker Hub repo, tag suffix) for pins that track a dated build
-# instead of a release tag.
+# pin name -> (Docker Hub repo, tag suffix), for pins tracking a dated build.
 HUB_DATED = {
     "lldap": ("lldap/lldap", "-alpine"),
 }
-# Pins whose upstream number is not the question. Each of these is a decision
-# that outlives any single release, so the note is the answer, not the version.
+# Pins whose upstream number is not the question; the note is the answer.
 SKIP = {
     "jellystat_db": "PostgreSQL major upgrades need a migration, not a bump - check deliberately",
     "relay_base": "stays on the python 3.14/alpine3.24 line; take patch releases only",

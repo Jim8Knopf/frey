@@ -75,6 +75,39 @@ media_acquisition:
   vpn:
     enabled: "{{ media_vpn.enabled | bool }}"
     container_name: gluetun
+    # Gluetun's DNS-over-TLS upstreams, and there is more than one on purpose.
+    # Its default is cloudflare alone, which lost 35% of uncached lookups
+    # inside the tunnel when measured on 2026-12-07 (TLS handshakes to
+    # 1.1.1.1:853 reset repeatedly on a ~900ms-RTT exit). Every failed lookup
+    # reads to an *arr as a failed indexer, so searches returned nothing and
+    # indexers earned escalating bans while the sites answered fine from the
+    # host. Three independent providers mean a reset is retried elsewhere.
+    dns_upstreams: cloudflare,quad9,google
+    # Healthcheck tolerance. Every tunnel rebuild flushes Gluetun's DNS cache
+    # and its upstream TLS connections, so a twitchy check is a direct cause
+    # of empty indexer searches. Measured 2026-12-07: three rebuilds in twelve
+    # minutes, all of them the healthcheck rather than an OpenVPN disconnect.
+    #
+    # Tolerance here is the secure direction: while the tunnel is down the
+    # killswitch stops traffic rather than leaking it, so patience costs idle
+    # time and nothing else.
+    # Hostnames to keep in Gluetun's DNS cache. The site hosts are discovered
+    # from Prowlarr automatically; these are the API hosts the Cardigann
+    # definitions call instead, which are NOT the configured baseUrl and were
+    # the ones actually failing (Prowlarr died on apibay.org while all seven
+    # baseUrl hosts resolved from cache). Add to this if a new indexer's logs
+    # show a hostname that is not its site.
+    dns_warm_enabled: true
+    # Shorter than the TTL these sites publish (commonly 300s).
+    dns_warm_interval: 3min
+    dns_warm_extra_hosts:
+      - apibay.org
+      - api.knaben.org
+      - movies-api.accel.li
+      - archive.org
+    health_initial_wait: 120s
+    health_wait_addition: 60s
+    health_success_interval: 20s
     hostname: gluetun
     image: "qmcgaw/gluetun:{{ media_versions.gluetun }}"
     mem_limit: 512m
@@ -119,8 +152,213 @@ media_acquisition:
   # `nmcli networking connectivity` reporting "portal" counts as NOT usable,
   # which is the whole point.
   # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # VPN NAMESPACE GUARD
+  #
+  # Restarting Gluetun gives it a new network namespace and leaves every
+  # `network_mode: service:gluetun` client in the old one, with no route out
+  # and nothing anywhere reporting it -- see frey-vpn-netns-guard's own header
+  # and roles/media_acquisition/README.md. The guard re-checks the invariant
+  # and recreates whatever drifted.
+  # ---------------------------------------------------------------------------
+  netns_guard:
+    enabled: true
+    # Every minute. The check is one `docker inspect` and a readlink per
+    # container, and the cost of missing the fault is that nothing downloads
+    # until somebody notices -- which took two days once already.
+    interval: 1min
+    # The Riseup helper's lock, shared on purpose: it recreates these same
+    # services at the end of a tunnel rebuild, and two concurrent
+    # `compose up --force-recreate` runs against one service is the only way
+    # this guard could do harm.
+    lock_file: /run/frey-riseup-renew.lock
+    # The second invariant this guard watches: the Cloudflare solver must be
+    # able to start a browser.
+    #
+    # Byparr leaks a Firefox process every time a page crashes mid-solve -
+    # three were alive on 2026-12-08, the oldest for 3h34m - so its pid cgroup
+    # fills over hours until no new browser can be forked at all. Nothing
+    # reports it: the container stays `Up`, and the only visible symptom is
+    # 1337x failing every check and being re-banned for 24 hours each time.
+    #
+    # A recreate is the whole cure, and it is the same recreate the namespace
+    # arm already performs, under the same lock. 80% of pids_limit is far
+    # above a genuinely busy solver (an idle Byparr runs 5 threads, a solve a
+    # few hundred) and far below the 90% at which the fork refusals began.
+    solver_pids_pct: 80
+    # The same leak seen through memory rather than pids, because the two do
+    # not always arrive together: one browser holding an enormous page fills
+    # the cgroup without filling the pid table, and keeps answering /docs in
+    # milliseconds - so neither the pid arm nor the healthcheck sees it.
+    #
+    # A cap does not kill. Measured 2026-12-08, Byparr held 99.5% of its 2 GiB
+    # with 103,589 reclaim events and `oom_kill 0`: nothing killed it, so
+    # `restart: unless-stopped` never applied and it starved in place for
+    # seventeen hours. The cost landed on the HOST - with zram swap full the
+    # kernel could only evict page cache, which refaulted at ~230 MB/s and
+    # took the Pi to 70% iowait. Video would not play.
+    solver_memory_pct: 97
+    # Consecutive checks at the ceiling before a recreate. Three at the 1min
+    # interval above is ~3 minutes, which cannot be a solve: those were
+    # measured at 52-66s. This number is the one that keeps the guard from
+    # killing real work - Byparr is EXPECTED to reach for its extra GiB
+    # mid-solve, and dropping a solve costs a failed indexer test, which earns
+    # a 24-hour ban.
+    solver_memory_checks: 3
+
+  # ---------------------------------------------------------------------------
+  # AUDIOBOOK PIPELINE METRICS
+  #
+  # A request crosses five services between "I want this book" and a file on
+  # disk - AudioBookRequest or ReadMeABook, Prowlarr, the Cloudflare solver,
+  # qBittorrent, then Chaptarr or the import helper - and on 2026-12-08 four
+  # requests had been stuck since 27 October because faults in three of them
+  # were each individually invisible. Every one had a crisp signal nobody was
+  # reading. This exports them; see the collector's header for the list.
+  #
+  # Purely a collector: it repairs nothing and is safe to switch off.
+  audiobook_pipeline:
+    enabled: true
+    # Every ten minutes. Deliberately slower than the gate and the namespace
+    # guard, because nothing here is self-healing - a late reading only costs
+    # a late alert - and the `find` across the media tree is the most
+    # expensive thing it does.
+    interval: 10min
+
+  # ---------------------------------------------------------------------------
+  # BACKFILL
+  #
+  # Nothing in any *arr ever searches the back catalogue: RSS Sync only shows
+  # what indexers publish now, so an episode that aired in 2008 is never
+  # surfaced. Measured 2026-12-04, that left 451 monitored episodes missing
+  # with 323 of them not even in the download client, and 65 of those
+  # (all of Merlin) had never been searched once.
+  #
+  # The danger is the cure, not the disease. Prowlarr stamps `disabledTill` at
+  # failure + 24h and EVERY FAILED RETRY RESETS THE FULL 24 HOURS, so a bulk
+  # search on a weak link locks every indexer out for a day and keeps
+  # extending it -- which is exactly what one accidental search did on
+  # 2026-12-04. These defaults are therefore deliberately slow, and
+  # frey-media-backfill refuses to search at all unless the uplink, the
+  # tunnel, DNS inside the tunnel, every indexer and the download queue all
+  # look healthy. See its header for the full list of gates.
+  # ---------------------------------------------------------------------------
+  backfill:
+    enabled: true
+    state_dir: /var/lib/frey-media-backfill
+    # Half-hourly, three items a run: ~144 searches a day, which clears a
+    # 450-item backlog in about three days and is far below anything an
+    # indexer would notice. Raising either is the first thing to reconsider
+    # if indexers start getting banned.
+    interval: 30min
+    max_items_per_run: 3
+    # How long before the same item is searched again. A week: long enough
+    # that a whole backlog cycles first, so nothing is retried while anything
+    # else has never been tried at all.
+    research_after_hours: 168
+    # Stop adding work when the client already has this many TORRENTS in
+    # flight for that app, or when too many of them are stalling. Piling
+    # searches onto a saturated client is what turns downloads into Cleanuparr
+    # reaps, and reaps into an exhausted blocklist that can never be grabbed
+    # again.
+    #
+    # Counted in torrents, NOT queue records, because an *arr queue is per
+    # episode: measured 2026-12-05, Sonarr reported 111 records for 14
+    # torrents. The first version of this capped records at 60 meaning "60
+    # downloads" and was really stopping TV at about eight, which held the
+    # whole backlog shut while qBittorrent sat nearly idle. 25 leaves room to
+    # drain against a client that was tuned for ~200 connections, and
+    # max_stalled_ratio is the gate that actually protects against
+    # over-committing a weak uplink.
+    max_active_torrents: 25
+    max_stalled_ratio: 0.5
+    # Release old blocklisted releases a few at a time so exhausted episodes
+    # get another chance. They were stall victims, not bad releases.
+    max_blocklist_releases_per_run: 2
+    blocklist_min_age_hours: 24
+    # LOSS is the gate that matters, and the one the 2026-12-04 ban needed and
+    # did not have: the link measured `full` and answered generate_204 while
+    # sitting at 33% packet loss. A reachable link is not a usable one.
+    max_packet_loss_pct: 10
+    # Latency is only a backstop against a pathological link, which is why
+    # this is generous. 400ms was measured blocking 33 of 82 runs over 48
+    # hours while loss was 0% -- it was the single biggest reason the backlog
+    # did not drain.
+    #
+    # The reason is that average RTT is the wrong statistic for this uplink.
+    # Measured 2026-12-07 over 30 pings: a floor of 55-114ms with mdev of
+    # 80-268ms, giving averages of 167/237/336/358/422/515ms. The path is
+    # short; the average is dragged up by bufferbloat spikes. An indexer
+    # request has a 15-100s timeout and does not care. Nothing in the 2026
+    # ban events was caused by latency -- they were loss and DNS.
+    max_rtt_ms: 1500
+    probe_target: 1.1.1.1
+    # Doubling backoff, capped at 4x, if indexers go down right after our own
+    # searches -- that means the gate judged the link wrong.
+    backoff_hours: 6
+    # How much of a season must be missing before it is searched as a PACK
+    # rather than episode by episode.
+    #
+    # Searching per episode is the wrong unit for a back catalogue. Measured
+    # 2026-12-07: 323 missing episodes spanned just 28 (series, season) groups
+    # and not one was a lone episode -- 24 were at least 75% missing and most
+    # were a complete season. Old shows are published as packs, and this
+    # library already fills that way: Sonarr's queue held 111 episode records
+    # from 14 torrents. One SeasonSearch therefore replaces up to 25
+    # EpisodeSearches, which is 11x fewer indexer requests for the same
+    # backlog -- and indexer requests are the thing that has gone wrong in
+    # every incident here, at a cost measured in days of bans.
+    #
+    # Below the threshold a pack would re-download episodes already on disk,
+    # so the stragglers are searched individually instead.
+    season_pack_threshold: 0.75
+
+    # Which apps to backfill, and the command each one takes.
+    # season_command is optional: movies and albums have no season to group by.
+    services:
+      - name: sonarr
+        command: EpisodeSearch
+        payload_key: episodeIds
+        season_command: SeasonSearch
+      - name: radarr
+        command: MoviesSearch
+        payload_key: movieIds
+      - name: lidarr
+        command: AlbumSearch
+        payload_key: albumIds
+      # Chaptarr was missing here until 2026-12-08, and it is the omission
+      # that made "I requested some audiobooks and nothing happened" the
+      # expected outcome rather than a fault.
+      #
+      # The reasoning at the top of this section applies to books exactly as
+      # it does to episodes - RSS Sync only ever shows what an indexer
+      # publishes NOW - but books are worse, because an audiobook request is
+      # almost always for a back catalogue title. A novel published in 2019 is
+      # never in today's RSS feed. So a monitored book with nothing on disk
+      # was searched once when it was added, if at all, and then never again
+      # by anything: no scheduled task in Chaptarr, and no entry here.
+      #
+      # Measured on the same day: four requests had been sitting in
+      # AudioBookRequest since 2026-10-27 and 2026-10-30, and the user had
+      # since added the same author to Chaptarr by hand - which is what
+      # someone does when the request front end quietly does nothing.
+      #
+      # BookSearch/bookIds are Readarr's names, which Chaptarr keeps as a
+      # fork of it. No season_command: a book has nothing to group by, same
+      # as a movie or an album.
+      - name: chaptarr
+        command: BookSearch
+        payload_key: bookIds
+
   uplink_gating:
     mode: pause
+    # Probed with a RANDOM label under this domain to decide whether the VPN
+    # namespace can resolve anything it has not already cached -- see
+    # tunnel_dns_is_answering() in frey-media-gate.sh.j2 for why a cached
+    # name and a reserved TLD both give false confidence. Only ever queried
+    # for names that cannot exist, one query per gate run, and always from
+    # inside the tunnel so no venue resolver ever sees it.
+    dns_probe_domain: cloudflare.com
     grace_seconds: 300
     metered_down_limit_kib: 256
     metered_up_limit_kib: 64
@@ -558,16 +796,29 @@ media_acquisition:
     # whole stack mid-search. Nothing below needs a deploy at a new parking
     # spot. See the `media_dns` tag in tasks/main.yml.
     # -------------------------------------------------------------------------
-    # Name used to test whether an upstream really answers. Deliberately not an
-    # indexer domain: those are exactly what a filtering network blocks, so one
-    # would report a healthy resolver as dead.
+    # Domain used to test whether an upstream really answers. Deliberately not
+    # an indexer domain: those are exactly what a filtering network blocks, so
+    # one would report a healthy resolver as dead.
+    #
+    # A RANDOM LABEL is prefixed to it at probe time, and that part is not
+    # cosmetic. A bare known name is answered from the resolver's own cache
+    # long after the upstream behind it has died: `archive.org` resolved while
+    # every fresh name timed out, and `getent hosts apibay.org` succeeded
+    # minutes after Prowlarr had failed on that very name. So a fixed probe
+    # reports `answers` for all four upstreams during a real outage, which is
+    # the single most misleading thing this script can say. A reserved TLD is
+    # no better - dnsmasq answers `.invalid` itself, never consulting anyone.
+    #
+    # This is the same probe shape frey-media-gate's tunnel_dns_is_answering()
+    # and frey-media-backfill already use; it was the one place still asking a
+    # question the cache could answer.
     #
     # These two names are read by the frey-media-dns-upstream script template.
     # They were previously spelled `probe_timeout` and `fall_back_to_host_
     # resolvers` here while every consumer read `probe_timeout_seconds` and
     # `fallback_to_uplink`, so both settings were silently inert - the defaults
     # happened to match, which is why it never showed.
-    probe_name: example.com
+    probe_name: cloudflare.com
     probe_timeout_seconds: 3
     # Forward to the uplink's own DHCP resolvers while none of `upstreams`
     # answers. Turning this off removes the servers-file indirection entirely:
@@ -917,6 +1168,39 @@ media_acquisition:
       # endpoint runs an actual browser solve and outlasts any reasonable
       # timeout, which left the container permanently marked unhealthy.
       health_path: /docs
+      # 1024, not the 512 every other container in this stack gets.
+      #
+      # Measured 2026-12-08, after sixteen hours up: pids.current was 462 of
+      # 512 and pids.events reported `max 138` - a hundred and thirty-eight
+      # times the cgroup refused a fork. Firefox does not survive that. It
+      # logs `SandboxBroker: thread creation failed (1 brokers): EAGAIN`,
+      # then `Compositor thread not started`, then dies with SIGSEGV, and
+      # Byparr answers Prowlarr `500` or `502` with
+      # `Page.goto: Target page, context or browser has been closed`.
+      #
+      # What that costs is not a dead container. It is 1337x - which this
+      # inventory calls the single biggest win for finding audiobooks, and
+      # which is the only indexer wearing the Cloudflare tag - failing every
+      # check and earning a fresh 24h ban each time anything retries it.
+      #
+      # The headroom is not the whole fix, because the leak that fills it is
+      # upstream's (see block_media below and the solver arm of
+      # frey-vpn-netns-guard). It buys the hours in which the guard notices.
+      pids_limit: 1024
+      # Solve a challenge without downloading what a challenge never reads.
+      #
+      # Byparr 3.x exposes exactly one knob that reduces work per solve, and
+      # the interstitial is a few KB of HTML and JavaScript - images, fonts,
+      # video and audio on the page behind it are fetched, decoded and held in
+      # the browser's heap for nothing. Measured on the same run as the pids
+      # figures above: memory.peak was 2148040704 bytes against a 2 GiB cap,
+      # i.e. pinned exactly at the ceiling, with 214366 allocation stalls.
+      #
+      # This is the `mem_limit: 1g -> 2g` lesson from 2026-11-17 one level up.
+      # Raising the cap again is the thing this host cannot afford - host swap
+      # was 2047/2047 MiB full with 148 MiB of RAM free when this was measured
+      # - so the work has to shrink instead.
+      block_media: true
 
     recyclarr:
       # TRaSH-guide quality profiles and custom formats as code, on a timer.
@@ -965,11 +1249,88 @@ media_acquisition:
     sonarr:
       template: web-1080p-v4
       quality_profile: WEB-1080p
-    # Scores applied on top of the TRaSH templates.
+    # Scores applied on top of the TRaSH templates. NOTE: these only take
+    # effect if Recyclarr ever syncs, which on this Pi it has not - see
+    # configure/codecs.yml, which applies the codec policy through the
+    # application APIs instead, the same way the language policy is applied.
     score_overrides:
       x265_hd: -10000      # browsers transcode HEVC
       av1: -10000
       hdr_without_sdr: -10000
+
+  # ---------------------------------------------------------------------------
+  # CODEC POLICY -> custom format scores
+  #
+  # The Pi 5 has no video ENCODER, so every Jellyfin transcode is software and
+  # competes with the gateway for CPU. Which codec a release carries therefore
+  # decides whether a play is free or expensive.
+  #
+  # The three are deliberately NOT treated alike:
+  #
+  #   AV1  has no hardware decode on a Pi 5 at all, so it is expensive even
+  #        to direct-play. -10000 against a profile minimum of 0 means no
+  #        realistic score can rescue it: it is effectively a hard reject,
+  #        which is what CLAUDE.md asks for.
+  #
+  #   VC-1 is the worst case on this host and is also a hard reject. It has no
+  #        hardware decode on a Pi 5, AND no browser or TV app can direct-play
+  #        it, so it is the one codec that forces BOTH a software decode and a
+  #        software encode on every client. Measured 2026-12-08 on an
+  #        otherwise idle Pi, a 1080p VC-1 BluRay REMUX transcoded at 0.86x
+  #        realtime - 21 fps against the 23.976 the stream needs. While the
+  #        host was starved of memory the same file managed 0.12-0.44x. Below
+  #        1.0x there is no buffer depth that hides it: playback stalls, the
+  #        viewer seeks, and each seek restarts the transcode from scratch.
+  #
+  #        This is not hypothetical. One VC-1 file reached the library, it was
+  #        the first one somebody tried to watch, and it produced eight
+  #        abandoned transcodes in half an hour. Of 187 files in the library
+  #        it was the only VC-1, so rejecting it costs nothing and bans no
+  #        release anyone would want.
+  #
+  #   HEVC/x265 DOES decode in hardware here. It direct-plays fine to a TV or
+  #        a Jellyfin app; only browsers cannot take it and force a transcode.
+  #        So it is penalised, not banned - and that distinction matters,
+  #        because measured 2026-12-07 the ONLY 1080p releases of Merlin on
+  #        the configured indexers were x265 and AV1. Rejecting both would
+  #        have made 65 wanted episodes permanently unobtainable.
+  #
+  # THE ARITHMETIC MATTERS, because scores are additive with the language
+  # scores and the profile minimum is 0 (see languages.require_one):
+  #
+  #   English (+500) + x265 (-200) = +300  -> allowed, ranked below H.264
+  #   German  (+300) + x265 (-200) = +100  -> allowed
+  #   no language match + x265     = -200  -> rejected, which is correct for
+  #                                           a release we cannot identify
+  #   anything + AV1               < -9000 -> rejected
+  #   anything + VC-1              < -9000 -> rejected
+  #
+  # Raising the x265 penalty past the primary language score turns it from a
+  # preference into a ban. That is the one number to be careful with.
+  # ---------------------------------------------------------------------------
+  codecs:
+    enabled: true
+    # Applied to every quality profile, so it follows the series wherever they
+    # are assigned. minFormatScore is deliberately NOT touched: it belongs to
+    # the language policy and changing it here would silently alter that.
+    all_profiles: true
+    formats:
+      - name: Frey AV1
+        # Word-boundary anchored so "AV1" inside a hash or a group name does
+        # not match.
+        pattern: "\\bAV1\\b"
+        score: -10000
+      - name: Frey VC-1
+        # The leading \b is what keeps this off H.264: "AVC" and "AVC-1080p"
+        # both contain "VC", but the V is preceded by a word character so the
+        # boundary fails. The trailing \b likewise stops "VC-1080p" matching
+        # on its leading 1. Separator optional, because release names arrive
+        # dot-separated as often as hyphenated.
+        pattern: "\\bVC[-. ]?1\\b"
+        score: -10000
+      - name: Frey HEVC
+        pattern: "\\b([xh][. ]?265|HEVC)\\b"
+        score: -200
 
   # ---------------------------------------------------------------------------
   # SPOKEN LANGUAGE POLICY -> custom format scores
@@ -1002,6 +1363,41 @@ media_acquisition:
   # media_language_require_one in group_vars/all/media.yml. Everything else in
   # this block is a knob you should not normally need.
   # ---------------------------------------------------------------------------
+  # ----------------------------------------------------------------------------
+  # SUBTITLES (Bazarr)
+  #
+  # Bazarr ran for seven weeks fetching nothing, because it shipped with no
+  # providers enabled and its own seed template said picking them was a
+  # "one-time step" to do by hand. It was never done. These two keys are plain
+  # config.yaml values, so they converge like anything else -- see
+  # tasks/configure/bazarr.yml.
+  # ----------------------------------------------------------------------------
+  subtitles:
+    # Providers that need NO account, API key or user-agent string, verified
+    # against this Bazarr (1.6.2) on 2026-12-21 -- all three report
+    # `status: Good` and subtitlecat actually delivered.
+    #
+    # Deliberately NOT here: subf2m ('User-agent config missing') and
+    # subsource ('Api_key must be specified'). Both throttle themselves for
+    # TWELVE HOURS on a ConfigurationError, so enabling one you cannot
+    # configure is worse than leaving it out -- it fills the log and the
+    # provider list with permanent failures. opensubtitles.com is the best
+    # source by far and wants only a free account; add `opensubtitlescom`
+    # here once its credentials are in the vault.
+    providers:
+      - subtitlecat
+      - yifysubtitles
+      - bsplayer
+    # Treat PGS and VobSub tracks inside a file as NOT being subtitles.
+    #
+    # They are pictures. Jellyfin can only show them by burning them into the
+    # video, which is a full re-encode, and this Pi has no video encoder -- so
+    # selecting one turns a direct play into the 0.886x-realtime stall that
+    # `frey-transcode` exists to eliminate. Left false, Bazarr counts them as
+    # present, reports nothing missing, and never fetches the text subtitle
+    # that would have streamed for free.
+    ignore_image_subs: true
+
   languages:
     # Ordered, best first. One custom format per entry, named
     # "Language: <language>", matching on the app's own language id.

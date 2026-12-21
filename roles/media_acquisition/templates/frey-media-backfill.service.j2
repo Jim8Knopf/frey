@@ -1,0 +1,20 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Search for requested media that nothing has looked for yet
+Documentation=file:///usr/local/bin/frey-media-backfill
+After=docker.service NetworkManager.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frey-media-backfill run
+# Never a boot blocker, and a skipped run is the normal, correct outcome: the
+# gates refuse far more often than they proceed, by design.
+SuccessExitStatus=0 1
+# The uplink probe alone is ten pings, and a wanted list of several thousand
+# items is copied out of each container. Generous, but bounded -- a run that
+# outlives this is wedged and must not overlap the next firing.
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

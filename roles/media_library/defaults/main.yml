@@ -15,6 +15,144 @@ media_library:
   stack_dir: "{{ frey.base_dir }}/stacks/media_library"
 
   # ----------------------------------------------------------------------------
+  # LOCAL TRANSCODE - make unstreamable files streamable, once, offline
+  #
+  # WHY THIS EXISTS
+  #
+  # Three files in a 187-file library could not be streamed over FreyHub,
+  # measured 2026-12-08:
+  #
+  #   LOTR (1978)              22.3 Mbps  VC-1   nothing decodes VC-1 in
+  #                                              hardware here and no client
+  #                                              direct-plays it, so it forces
+  #                                              a software decode AND encode:
+  #                                              0.886x realtime on an IDLE Pi
+  #   The Wild Robot           37.7 Mbps  h264   above what the AP can carry
+  #   War of the Rohirrim      29.7 Mbps  h264   at the edge of it
+  #
+  # The AP is 2.4 GHz, 20 MHz wide, and a client links at 72.2 Mbit/s PHY --
+  # call it 35-40 Mbit/s of real TCP, shared with the uplink radio. So a file
+  # over ~15 Mbps is a gamble and one at 37.7 Mbps simply cannot be played.
+  #
+  # Re-encoding them to ~4.5 Mbps H.264 + AAC makes all three direct-play, and
+  # takes 76 GB down to ~12 GB. The storage is a side effect, not the reason:
+  # the NVMe is 23% used with 2.7 TB free.
+  #
+  # WHY ON THE PI, WHICH IS THE SLOW OPTION
+  #
+  # Because the network is slower. Pulling 28 GB to a laptop over a 35 Mbit/s
+  # link costs ~1.8 h before any encoding starts, and the result has to come
+  # back. The Pi reads and writes the same NVMe at GB/s, so even at 0.8x
+  # realtime it wins end to end -- and it needs nobody present.
+  #
+  # WHY IT RUNS INSIDE THE JELLYFIN CONTAINER
+  #
+  # Two reasons, and the first is the important one: that container is capped
+  # at `NanoCpus=2000000000` -- 2.0 of the Pi's 4 cores -- so an encode there
+  # structurally CANNOT starve the gateway, which is the one service this host
+  # may never lose. It also already carries jellyfin-ffmpeg with libx264 and
+  # libfdk_aac, so nothing new is installed on the host.
+  #
+  # Note `nice` on a `docker exec` does NOT reach the exec'd process: it nices
+  # the client, not the container's task. So the nice level is applied INSIDE
+  # the container, where /usr/bin/nice and /usr/bin/ionice both exist.
+  # ----------------------------------------------------------------------------
+  transcode:
+    enabled: true
+    # The timer is deliberately OFF. This is a one-off cleanup of three known
+    # files, and the acquisition policy now rejects VC-1 outright, so new
+    # offenders should be rare. Run it by hand; switch this on only if manual
+    # imports start producing candidates.
+    timer_enabled: false
+    timer_interval: daily
+    # Which library roots to scan. Movies only: the *arr bookkeeping below is
+    # implemented for Radarr, and a TV candidate would need Sonarr's series
+    # endpoints instead. Episodes measured 8-14 Mbps, under the threshold.
+    roots:
+      - movies
+    # A candidate is any file whose video codec appears here, at ANY bitrate.
+    # VC-1 is unplayable on this host no matter how small the file is.
+    reject_codecs:
+      - vc1
+    # ...or whose overall bitrate exceeds this. 15 is chosen against the AP's
+    # ~35-40 Mbit/s of usable throughput, not against any quality judgement:
+    # above this, playback depends on the radio being perfect.
+    max_bitrate_mbps: 15
+    # Never touch anything above 1080p. There is none today, and a 2160p
+    # re-encode on a host with no encoder is a different decision.
+    max_height: 1080
+    # Below this there is nothing to win.
+    min_size_mb: 500
+    # veryfast, not medium, and this was measured rather than assumed. On this
+    # Pi, 1080p H.264 source at CRF 20: veryfast 0.829x -> 4.4 Mbps, medium
+    # 0.385x -> 5.2 Mbps. medium is 2.2x slower AND produced the BIGGER file
+    # on this content, so it buys nothing here.
+    preset: veryfast
+    # CRF 20 is near-transparent at 1080p.
+    crf: 20
+    # ...and CRF ALONE IS NOT ENOUGH, which cost a 4-hour encode to learn.
+    #
+    # Half the reason a file is a candidate is that its bitrate is above what
+    # the AP can carry, and a pure CRF encode makes no promise whatsoever about
+    # bitrate. LOTR 1978 came out of CRF 20 at **15.1 Mbps** against an
+    # estimate of 4.5 -- 1978 hand-drawn animation is full of film grain, and
+    # grain is the most expensive thing there is at a fixed quality target.
+    # The conversion fixed the codec and left the bandwidth problem exactly
+    # where it was, one notch under the threshold that selected it.
+    #
+    # So VBV caps it. CRF still drives quality, and still produces a small file
+    # for content that deserves one; this only binds when CRF would have
+    # overshot the link. 6 Mbps average with a 2-second buffer sits comfortably
+    # inside the ~15 Mbps the AP really carries, with room for the uplink radio
+    # that shares the band.
+    max_output_mbps: 6
+    # 2 of 4 cores, matching the container's own cap. Raising this cannot help
+    # -- the cgroup refuses it -- and lowering it only makes the job longer.
+    # Confirmed during the LOTR 1978 encode on 2026-12-21: ffmpeg sat at 199%
+    # of one core against a `cpu.max` of `200000 100000`, so the cgroup and not
+    # the thread count is what bounds it. Don't go looking for speed here.
+    threads: 2
+    nice: 19
+    # AAC, and 5.1 at most. The sources carry TrueHD 7.1, which no client here
+    # direct-plays and which AAC supports only patchily; 5.1 is the widest
+    # thing every target handles. Every audio track is converted, because the
+    # sources are MULTi and dropping a language is not this tool's decision.
+    audio_codec: aac
+    audio_bitrate: 384k
+    audio_max_channels: 6
+    # Subtitles are copied, not burned. They are PGS image subs, which only
+    # Matroska can carry -- hence the container stays mkv, and hence burning
+    # them in would mean a second full encode for no gain.
+    copy_subtitles: true
+    # Gates. A skipped run is the normal, correct outcome of most of these.
+    #
+    # The encode is bounded to 2 cores by the cgroup, so these guard against
+    # making a bad moment worse rather than against the encode itself.
+    max_load: 3.0
+    max_temp_c: 70
+    # Headroom required beyond the estimated output size.
+    min_free_gb: 20
+    # One file per invocation by default. Each one takes 2-3 hours, and a
+    # 7-hour unattended run is harder to reason about than three 2-hour ones.
+    max_per_run: 1
+    # Verification tolerance between source and output duration, in seconds.
+    # A truncated encode is the failure that matters, and it shows up here.
+    duration_tolerance_s: 2
+    # After a verified swap, unmonitor the movie in Radarr. Without this the
+    # next RSS run sees a file below the profile's Remux-1080p cutoff and
+    # re-downloads the 28 GB original over a metered uplink -- undoing the
+    # work and costing the data. Bookkeeping happens BEFORE the encode starts,
+    # so a 2-hour job is never begun unless it can be finished safely.
+    unmonitor_in_radarr: true
+    state_dir: /var/lib/frey-transcode
+    lock_file: /run/frey-transcode.lock
+    # Radarr's API key, 0600 and root-owned. The systemd unit loads it as an
+    # EnvironmentFile, and the tool reads this same file directly when it is
+    # run by hand -- which is the documented way to run it, and which
+    # therefore must not silently lose the Radarr guard.
+    env_file: /etc/frey/transcode.env
+
+  # ----------------------------------------------------------------------------
   # NAVIDROME SMART PLAYLISTS
   #
   # A smart playlist is a set of rules, not a list of tracks: Navidrome
@@ -215,7 +353,7 @@ media_library:
     readmeabook:
       enabled: "{{ media_enable.readmeabook | default(false) | bool }}"
       upstream_image: ghcr.io/kikootwo/readmeabook:{{ media_versions.readmeabook }}
-      image: frey/readmeabook:{{ media_versions.readmeabook }}-bilingual7
+      image: frey/readmeabook:{{ media_versions.readmeabook }}-bilingual8
       container_name: readmeabook
       hostname: readmeabook
       port: 3030
@@ -229,7 +367,7 @@ media_library:
       # months", and so on. A 4TB disk shared with Immich fills up quietly
       # otherwise.
       enabled: "{{ media_enable.maintainerr | bool }}"
-      image: ghcr.io/jorenn92/maintainerr:{{ media_versions.maintainerr }}
+      image: ghcr.io/maintainerr/maintainerr:{{ media_versions.maintainerr }}
       container_name: maintainerr
       hostname: maintainerr
       port: 6246

@@ -1,0 +1,20 @@
+[Unit]
+# Managed by Ansible role: media_library
+Description=Look for library files this host cannot stream
+Documentation=file:///usr/local/bin/frey-transcode
+
+[Timer]
+# Overnight by default, and OFF by default: see transcode.timer_enabled. This
+# is a one-off cleanup of three known files, and the acquisition policy now
+# rejects VC-1 outright, so new candidates should be rare enough that running
+# the tool by hand is the honest answer.
+OnCalendar={{ media_library.transcode.timer_interval }}
+# A deploy that lands at 03:00 must not start a three-hour encode the moment
+# the timer is installed.
+Persistent=false
+RandomizedDelaySec=30min
+AccuracySec=5min
+Unit=frey-transcode.service
+
+[Install]
+WantedBy=timers.target

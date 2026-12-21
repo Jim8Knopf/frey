@@ -1,0 +1,29 @@
+---
+# Disabling it must actually remove it: a timer left enabled keeps running the
+# old script forever.
+- name: Stop and disable the VPN DNS cache warmer timer
+  ansible.builtin.systemd_service:
+    name: frey-vpn-dns-warm.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the VPN DNS cache warmer files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/frey-vpn-dns-warm.timer
+    - /etc/systemd/system/frey-vpn-dns-warm.service
+    - /usr/local/bin/frey-vpn-dns-warm
+    - "{{ frey.base_dir }}/metrics/textfile/media_vpn_dns_warm.prom"
+  register: dns_warm_removed
+  tags: [media, media_acquisition]
+
+- name: Reload systemd after removing the VPN DNS cache warmer
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: dns_warm_removed is changed
+  tags: [media, media_acquisition]

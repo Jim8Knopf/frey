@@ -1,16 +1,32 @@
 [Unit]
-Description=Check the Riseup VPN certificate and gateways hourly
+Description=Check the Riseup VPN certificate, gateways and tunnel health
 
 [Timer]
-OnBootSec=10min
-# Hourly, not daily. The dispatcher hook handles the normal case -- an uplink
-# appearing -- within seconds, but it only fires when NetworkManager reports a
-# change. An uplink that was associated the whole time while its backhaul was
-# dead may produce no event at all, and that is precisely the long-outage case
-# this has to recover from. An hour bounds the worst case without costing
-# anything: the run is a sub-second no-op when the tunnel is healthy, and when
-# there is no uplink it gives up on a timeout and exits 0.
-OnUnitActiveSec=1h
+# Late enough that Docker and the tunnel have had their turn: Gluetun is given
+# 120s to bring a fresh tunnel up, and a run arriving mid-startup would see an
+# unhealthy container with nothing wrong with it. UNHEALTHY_STREAK guards this
+# too, so the margin is belt and braces.
+OnBootSec=5min
+# Every two minutes, not hourly.
+#
+# The dispatcher hook handles the normal case -- an uplink appearing -- within
+# seconds, but it only fires when NetworkManager reports a change. An uplink
+# that stays associated while its backhaul dies, or a gateway that stops
+# routing while still accepting connections, produces no event at all. That is
+# the long-outage case, and on 2026-12-10 it ran for thirteen hours.
+#
+# An hour was the wrong bound for it once the helper could rotate endpoints.
+# Rotation works by trying one endpoint and judging it a few minutes later, so
+# the timer interval is the step size of the search: hourly meant a day to
+# walk eight gateways, and two minutes means the first alternative is tried
+# within minutes and the whole menu inside about an hour and a half
+# (ROTATE_COOLDOWN, not this interval, paces the rebuilds).
+#
+# This is only affordable because a healthy tunnel settles liveness by itself:
+# the run is one `docker inspect` and one certificate check, and it never
+# probes a gateway. The eight TCP handshakes only happen when something is
+# already wrong.
+OnUnitActiveSec=2min
 # Run immediately if the window was missed, which is the normal state after
 # the Pi has been powered down.
 Persistent=true

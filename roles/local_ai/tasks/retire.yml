@@ -1,0 +1,187 @@
+---
+# ==============================================================================
+# RETIRE THE LOCAL AI STACK - a one-time teardown, not part of a deploy.
+#
+# Driven by playbooks/local_ai_retire.yml. Lives inside the role so the role's
+# own defaults are in scope: the stack directory, the broker's service name and
+# the model directory are all declared there, and transcribing them into a
+# playbook is how a teardown ends up missing one.
+#
+# WHY THIS IS NEEDED AT ALL
+#
+# Dropping a module from `frey.modules.enabled` stops it being DEPLOYED. It
+# does not stop it RUNNING: the role no longer executes, so nothing tears down
+# what the last deploy created, and the containers keep their restart policy
+# forever. That is the same orphan trap the role's own comment on disabled
+# components calls out - an `enabled: false` not paired with a removal is a
+# flag that silently does nothing.
+#
+# WHAT IT RECLAIMS
+#
+# Measured 2026-12-08: frey-local-ai-model held 3.85 GiB resident plus all
+# 2 GiB of the host's zram swap, with frey-openwebui at 507 MiB and the
+# campaign agent at 14 MiB. On a 16 GiB host already committed to 34 GiB of
+# declared limits, that was the single largest block of memory spent on
+# something which, in its entire life, served zero requests.
+#
+# WHAT IT DELIBERATELY DOES NOT DO
+#
+# The model weights stay on disk unless local_ai_retire_remove_models=yes.
+# They are several GiB that cost a slow uplink to fetch, they are not costing
+# any RAM once the container is gone, and deleting them is an administrator's
+# judgement call rather than a side effect - exactly the position the role
+# already takes on the retired campaign_ai model.
+# ==============================================================================
+
+- name: Check whether the local AI stack is still installed
+  ansible.builtin.stat:
+    path: "{{ local_ai.stack_dir }}/docker-compose.yml"
+  register: local_ai_retire_stack
+
+# Takes down every service in the project in one go, including any component
+# whose `enabled: false` has already removed it from the rendered file -
+# `remove_orphans` is what catches those, and they are the ones a hand-written
+# container list would miss.
+- name: Take down the local AI compose project
+  community.docker.docker_compose_v2:
+    project_src: "{{ local_ai.stack_dir }}"
+    state: absent
+    remove_orphans: true
+  register: local_ai_retire_down
+  failed_when: false
+  when:
+    - local_ai_retire_stack.stat.exists
+    - not ansible_check_mode
+
+# Belt and braces for a container created by an older compose project name, or
+# left behind by a `down` that partially failed. state: absent on a container
+# that is already gone is not a change, so this stays idempotent.
+- name: Remove any remaining local AI containers
+  community.docker.docker_container:
+    name: "{{ item }}"
+    state: absent
+  loop:
+    - frey-local-ai-model
+    - frey-local-ai-gateway
+    - "{{ local_ai.chat.container_name }}"
+    - "{{ local_ai.campaign.container_name }}"
+    - "{{ local_ai.hermes.container_name }}"
+    - "{{ local_ai.observer.container_name }}"
+  loop_control:
+    label: "{{ item }}"
+  failed_when: false
+  when: not ansible_check_mode
+
+# Template-unit instances cannot be addressed as a glob by systemd_service, so
+# the live instances are enumerated first. There is normally one per registered
+# model.
+- name: Find any live model download timer instances
+  ansible.builtin.shell:
+    cmd: >-
+      systemctl list-units 'frey-local-ai-download@*' --all --plain --no-legend
+      | awk '{print $1}'
+  register: local_ai_retire_download_units
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Stop and disable the local AI units
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop: >-
+    {{
+      [
+        local_ai.broker.service_name ~ '.service',
+        local_ai.broker.service_name ~ '-supervisor.service',
+        local_ai.broker.service_name ~ '-supervisor.timer',
+        'frey-notes-commit.service',
+        'frey-notes-commit.timer',
+      ] + (local_ai_retire_download_units.stdout_lines | default([]) | select | list)
+    }}
+  loop_control:
+    label: "{{ item }}"
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Remove the local AI unit files
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop:
+    - "{{ local_ai.broker.service_name }}.service"
+    - "{{ local_ai.broker.service_name }}-supervisor.service"
+    - "{{ local_ai.broker.service_name }}-supervisor.timer"
+    - frey-notes-commit.service
+    - frey-notes-commit.timer
+    - frey-local-ai-download@.service
+    - frey-local-ai-download@.timer
+  loop_control:
+    label: "{{ item }}"
+  register: local_ai_retire_units
+
+- name: Reload systemd after removing the local AI units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - local_ai_retire_units is changed
+    - not ansible_check_mode
+
+- name: Remove the local AI stack directory
+  ansible.builtin.file:
+    path: "{{ local_ai.stack_dir }}"
+    state: absent
+
+# Monitoring attaches alertmanager, alert-relay, loki and prometheus to this
+# network, and its compose file declares it external ONLY while local_ai is in
+# frey.modules.enabled. So those four keep hold of it until monitoring is
+# redeployed without that reference, and removing it before then would fail.
+# Checked rather than forced: an unused network is cosmetic, a failed teardown
+# step is not.
+- name: Check whether anything still holds the observation network
+  ansible.builtin.command:
+    cmd: docker network inspect {{ frey.ai_observe_network }} --format '{% raw %}{{range .Containers}}{{.Name}} {{end}}{% endraw %}'
+  register: local_ai_retire_net
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Remove the observation network once nothing is attached
+  community.docker.docker_network:
+    name: "{{ frey.ai_observe_network }}"
+    state: absent
+  when:
+    - not ansible_check_mode
+    - local_ai_retire_net.rc | default(1) == 0
+    - (local_ai_retire_net.stdout | default('') | trim) == ''
+
+- name: Remove the model weights only when explicitly asked
+  ansible.builtin.file:
+    path: "{{ local_ai.model_dir }}"
+    state: absent
+  when: (local_ai_retire_remove_models | default('no')) | bool
+
+- name: Report what is left to do
+  ansible.builtin.debug:
+    msg: >-
+      {{
+        ([
+          'Local AI retired. Remove `local_ai` from frey.modules.enabled if it'
+          ~ ' is still listed, then deploy monitoring so it stops declaring the'
+          ~ ' ' ~ frey.ai_observe_network ~ ' network.',
+        ])
+        + (
+          ['The ' ~ frey.ai_observe_network ~ ' network is still held by: '
+           ~ (local_ai_retire_net.stdout | default('') | trim)
+           ~ ' - re-run this playbook after that deploy to clear it.']
+          if (local_ai_retire_net.stdout | default('') | trim) != ''
+          else []
+        )
+        + (
+          ['Model weights kept at ' ~ local_ai.model_dir
+           ~ ' (pass -e local_ai_retire_remove_models=yes to delete them).']
+          if not ((local_ai_retire_remove_models | default('no')) | bool)
+          else []
+        )
+      }}

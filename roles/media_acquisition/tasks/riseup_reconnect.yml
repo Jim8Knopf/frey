@@ -17,7 +17,10 @@
 - name: Reconnect the VPN after a Riseup profile change
   ansible.builtin.command: /usr/local/bin/frey-riseup-renew --restart
   register: riseup_reconnect
-  changed_when: "'reconnected' in riseup_reconnect.stdout or 'updated' in riseup_reconnect.stdout"
+  changed_when: >-
+    'reconnected' in riseup_reconnect.stdout or
+    'updated' in riseup_reconnect.stdout or
+    'rejoined' in riseup_reconnect.stdout
   when:
     - media_vpn.enabled | bool
     - media_vpn.riseup | default(false) | bool
