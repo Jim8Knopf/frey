@@ -368,6 +368,34 @@
     mode: "0755"
   tags: [network, gateway, uplink, wifi_recovery]
 
+# The role's own profiles set powersave and the route metric explicitly, so a
+# network joined with plain `nmcli device wifi connect` - the normal thing to
+# reach for when parked somewhere new - silently did not get them. As
+# connection defaults matched on the interface, every profile on the uplink
+# radio inherits them however it was created.
+- name: Configure NetworkManager connection defaults for the uplink radio
+  ansible.builtin.template:
+    src: frey-uplink-nm-defaults.conf.j2
+    dest: /etc/NetworkManager/conf.d/90-frey-uplink.conf
+    owner: root
+    group: root
+    mode: "0644"
+  register: ngw_uplink_nm_defaults
+  when: network_gateway.upstream.enabled | bool
+  tags: [network, gateway, uplink, wifi_recovery]
+
+# `reload conf` re-reads configuration without touching active connections,
+# unlike restarting the service - which on this host would take FreyHub down
+# with it and is never an acceptable way to apply a setting.
+- name: Reload NetworkManager configuration
+  ansible.builtin.command:
+    cmd: nmcli general reload conf
+  changed_when: true
+  when:
+    - network_gateway.upstream.enabled | bool
+    - ngw_uplink_nm_defaults.changed | default(false)
+  tags: [network, gateway, uplink, wifi_recovery]
+
 # ---------------------------------------------------------------------
 # Opportunistic open Wi-Fi autojoin.
 #

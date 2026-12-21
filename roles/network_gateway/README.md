@@ -18,6 +18,61 @@ to convert it to an AP. AP changes arm a rollback timer until the run commits.
 Only override `network_gateway.safety.allow_reconfigure_control_interface`
 when a known-good recovery path exists.
 
+## Joining a network on site
+
+Use the ordinary NetworkManager tools. There is no Frey-specific command for
+this on purpose:
+
+```bash
+sudo nmcli device wifi connect "Campground WiFi" password "secret" ifname wlan1
+sudo nmcli device wifi connect "Cafe Free WiFi" ifname wlan1   # open network
+sudo nmcli connection show                                      # what is remembered
+sudo nmcli connection delete "Campground WiFi"                  # forget it
+```
+
+`nmcli device wifi connect` creates a profile with **autoconnect already on**,
+so it is a complete join-and-remember by itself, and the profile name matches
+none of the role's prefixes — which is what keeps it safe. The prune step
+deletes only `connection_prefix`-* profiles absent from `networks`, and
+autojoin disables autoconnect only on `autojoin_open.profile_prefix`-* ones.
+A profile named for its SSID is touched by neither.
+
+Two things make that work rather than merely appear to:
+
+- `/etc/NetworkManager/conf.d/90-frey-uplink.conf` sets `wifi.powersave` and
+  `ipv4.route-metric` as **connection defaults matched on the uplink
+  interface**, so every profile on that radio inherits the settings this
+  adapter needs no matter which tool created it. Powersave matters most:
+  deep power save is the usual reason an rtw88 USB adapter stops answering
+  while still on the bus, and the AP radio cannot scan, so losing the uplink
+  adapter leaves the van unable to look for any network at all. Verify it on
+  a live association with `iw dev wlan1 get power_save` — **not** with
+  `nmcli connection show`, which keeps printing the profile's stored
+  `default`/`-1` because NetworkManager applies connection defaults at
+  activation without writing them into the profile.
+- autojoin decides which profiles are its business by **autoconnect, not by
+  name**. Were it matching prefixes, a profile made this way would be
+  invisible to it: the selector would build a second, opportunistic profile
+  for an SSID that already had a working one, and a dead one would never be
+  abandoned.
+
+`ipv6.method` cannot be set as a connection default — NetworkManager accepts
+defaults only for properties whose unset state means "consult the
+configuration", and `ipv6.method` has a real default of `auto`. The role's own
+profiles set `ignore`; a hand-made one keeps `auto`. That is a consistency
+difference, not a fault: the AAAA trap behind `ignore` is handled a layer
+down, by `frey-media-dns` filtering AAAA for the container stack.
+
+To make a network survive a rebuild it has to be **declared**, which means the
+vault — `nmcli` profiles live only on this Pi:
+
+```bash
+ansible-vault edit inventory/group_vars/all/secrets.yml   # add to vault_uplink_networks
+```
+
+Then delete the local profile, or there are two profiles for one network and
+the prune step owns only one.
+
 ## Why the uplink stops autoconnecting
 
 Every long uplink outage so far has been the selector choosing badly and then
