@@ -47,46 +47,7 @@ media_versions:
   # which are discontinued.
   seerr: "v3.5.1"
   audiobookrequest: "1.11.0"
-  # Held at 1.2.13 deliberately. Upstream is at 1.4.0 and its fixes are wanted
-  # - a 180s Prowlarr search timeout instead of 60s, and a nightly retry that
-  # starts at most 2 searches a minute instead of up to 50 at once - but this
-  # tag is not a plain bump. roles/media_library/files/readmeabook-bilingual.js
-  # patches five sites in four minified chunks, each pinned to the chunk's
-  # sha256 so an unreviewed upstream change fails the build closed.
-  #
-  # Surveyed against the real 1.4.0 arm64 image on the Pi 2026-12-22:
-  #
-  #   - all 5 anchors are gone; the bundle was re-minified from scratch
-  #   - the 4 chunk FILENAMES are unchanged, so each patch's home is known
-  #   - the volume guard, the author-language and indexer-search anchors are
-  #     each a pure identifier rename (b->m, er->es, Y->et, s->i, i->n) and
-  #     re-derive cheaply. The volume bug itself is STILL PRESENT in 1.4.0:
-  #     `if(a.size>1||0===a.size&&null===m)return!1;` still never compares the
-  #     release's volume to the one requested, so the guard is still needed -
-  #     upstream's 1.4.0 fix is to works MERGING, a different thing
-  #   - patchWorks has no anchor at all. Edition grouping left works_service
-  #     for shared module 33614, and 1.4.0 no longer groups by a string key at
-  #     all: it decides pairwise in a predicate that returns "these are
-  #     different books". Read in full, that predicate compares series,
-  #     seriesPart, a "<prefix> Book N" form and a trailing number - and
-  #     NEVER language. So 1.4.0 does NOT keep German and English editions
-  #     apart and patchWorks is still needed; that question is answered.
-  #
-  # The obstacle is no longer what to patch but where. The patch itself gets
-  # SIMPLER - one clause added to the predicate instead of appending to a
-  # grouping key - but turbopack inlines that module into 37 of the 2,271
-  # chunks, each minified with its own identifiers: the same clause appears in
-  # 8 spellings (r,i / t,n / t,s / t,i / i,r / r,n / n,t / t,r). One exact
-  # string cannot match them, and this file's whole guarantee is exact strings
-  # plus a pinned digest, failing closed. Covering 37 copies means 37 anchors
-  # and 37 digests, or a regex - which gives that guarantee up.
-  #
-  # So the bump is a real piece of work, not a version change, and it is worth
-  # doing for the two fixes above. Bumping before it either fails the build
-  # closed on the first digest or ships 1.4.0 with no volume guard, which is
-  # the wrong-book bug this repo already fixed once.
-  # See roles/media_library/README.md.
-  readmeabook: "1.2.13"
+  readmeabook: "1.4.ß"
   maintainerr: "3.33.0"
   jellystat: "1.1.12"
   # PostgreSQL major upgrades are NOT automatic - a new major refuses to start
