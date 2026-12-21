@@ -78,6 +78,48 @@ after the original when it finds no usable result. Audiobook category restrictio
 matching thresholds remain in place to avoid treating ebooks as audiobooks.
 Catalogue language does not prove the language of a torrent: inspect ambiguous
 releases when the spoken language matters.
+
+### What upgrading past 1.2.13 costs
+
+Upstream is at 1.4.0 and two of its fixes are wanted here — a 180 s Prowlarr
+search timeout instead of 60 s, and a nightly retry sweep that starts at most
+two searches a minute instead of up to fifty at once. Both are upstream issue
+#601, and both are real faults this van has hit.
+
+The pin is still 1.2.13 because the patches above are checksum-pinned to the
+minified chunks they edit. Surveyed against the real 1.4.0 arm64 image on the
+Pi, 2026-12-22:
+
+| | 1.2.13 | 1.4.0 |
+| --- | --- | --- |
+| patch anchors found | 5 of 5 | **0 of 5** — re-minified from scratch |
+| chunk filenames | — | **unchanged**, so each patch's home is known |
+| chunks holding edition grouping | 1 | **42** of 2,271 |
+
+Three of the five re-derive cheaply, because only identifiers moved
+(`b`→`m`, `er`→`es`, `Y`→`et`, `s`→`i`, `i`→`n`). Worth knowing before anyone
+reads the 1.4.0 release notes and assumes the volume work is done upstream:
+**the volume bug is still there.** 1.4.0 still reads
+
+```js
+if(a.size>1||0===a.size&&null===m)return!1;
+```
+
+which still never compares the release's volume to the requested one. 1.4.0's
+"volumes of one series are no longer merged into one book" fixes works
+*merging* — a different code path — so the guard above is still load-bearing,
+and shipping 1.4.0 without it reintroduces the wrong-book bug in full.
+
+`patchWorks` is the one that costs. Edition grouping left `works_service` for
+shared module `33614`, which Next.js inlines into 42 route bundles instead of
+one, so the single-file, single-digest patch has no equivalent. **Answer this
+before porting it:** 1.4.0 groups by title, narrator and runtime and keeps
+volumes apart — does it also keep German and English editions apart? That
+separation is all `patchWorks` ever did. If 1.4.0 does it unaided, delete the
+patch instead of porting it; if not, 42 chunks need the language component in
+their grouping key. Test it against a 1.4.0 container holding this library's
+German titles — the overrides in `media_readmeabook_author_languages` name
+them — rather than reasoning from the release notes.
 | Maintainerr | `maintainerr.frey` | Rule-based library cleanup |
 | Jellystat | `jellystat.frey` | Playback statistics |
 
