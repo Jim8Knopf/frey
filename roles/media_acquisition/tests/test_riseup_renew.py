@@ -1054,3 +1054,87 @@ class StrandedClients(unittest.TestCase):
             self.module.main()
         recreate.assert_not_called()
         self.assertEqual(out.getvalue().strip(), 'unchanged')
+
+
+class ManualRotation(unittest.TestCase):
+    """`frey-riseup-renew rotate`, the way off a healthy-but-useless exit.
+
+    rotate() was only ever reachable behind tunnel_is_failing(), so an exit
+    Gluetun calls healthy could not be left however badly it behaved. Measured
+    2026-12-21: 89.187.173.174:80 passed every probe in this file while
+    blackholing AudioBookBay's 176.97.124.219 completely, and the audiobook
+    pipeline sat dead behind `verdict: ok`.
+    """
+
+    def setUp(self):
+        self.module = load()
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = pathlib.Path(self.temp.name)
+        self.module.PROFILE = str(root / 'profile')
+        self.module.PENDING = self.module.PROFILE + '.restart-pending'
+        self.module.LOCK = str(root / 'lock')
+        self.module.STAMP = str(root / 'stamp')
+
+    def run_rotate(self, internet=True, valid=True):
+        with patch.object(self.module, 'have_internet', return_value=internet), \
+             patch.object(self.module, 'still_valid', return_value=valid), \
+             patch.object(self.module, 'rotate', return_value='rotated') as rotate, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.module.locked_rotate()
+        return rotate, out.getvalue().strip()
+
+    def test_a_healthy_tunnel_is_still_rotated_when_asked(self):
+        """The whole point: the automatic path refuses this case."""
+        rotate, printed = self.run_rotate()
+        rotate.assert_called_once_with()
+        self.assertEqual(printed, 'rotated')
+
+    def test_the_cooldown_does_not_block_a_person(self):
+        """A human naming the verb knows something the probes cannot see."""
+        with patch.object(self.module, 'rotated_recently', return_value=True):
+            rotate, printed = self.run_rotate()
+        rotate.assert_called_once_with()
+        self.assertEqual(printed, 'rotated')
+
+    def test_off_grid_rotates_nothing(self):
+        """Every endpoint fails alike with no uplink; rotating burns the menu."""
+        rotate, printed = self.run_rotate(internet=False)
+        rotate.assert_not_called()
+        self.assertEqual(printed, 'offline')
+
+    def test_an_expiring_certificate_is_not_an_endpoint_problem(self):
+        rotate, printed = self.run_rotate(valid=False)
+        rotate.assert_not_called()
+        self.assertEqual(printed, 'incomplete')
+
+    def test_a_scheduled_run_holding_the_lock_is_not_joined(self):
+        """Two concurrent rebuilds is the one thing the lock prevents."""
+        holder = open(self.module.LOCK, 'w', encoding='utf-8')
+        self.addCleanup(holder.close)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rotate, printed = self.run_rotate()
+        rotate.assert_not_called()
+        self.assertEqual(printed, 'busy')
+
+    def test_the_lock_is_released_afterwards(self):
+        self.run_rotate()
+        self.run_rotate()
+        holder = open(self.module.LOCK, 'w', encoding='utf-8')
+        self.addCleanup(holder.close)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_the_verb_does_not_fall_through_to_an_ordinary_run(self):
+        """`status` used to fall through and printed `unchanged` for hours.
+
+        A rotation that then ran main() would rewrite the profile by the
+        ordinary rules, and endpoint_plan() would be free to re-elect the very
+        endpoint just penalised.
+        """
+        with patch.object(self.module, 'have_internet', return_value=True), \
+             patch.object(self.module, 'still_valid', return_value=True), \
+             patch.object(self.module, 'rotate', return_value='rotated'), \
+             patch.object(self.module, 'main') as inner, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.module.locked_rotate()
+        inner.assert_not_called()

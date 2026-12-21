@@ -78,6 +78,65 @@ after the original when it finds no usable result. Audiobook category restrictio
 matching thresholds remain in place to avoid treating ebooks as audiobooks.
 Catalogue language does not prove the language of a torrent: inspect ambiguous
 releases when the spoken language matters.
+
+### What upgrading past 1.2.13 costs
+
+Upstream is at 1.4.0 and two of its fixes are wanted here — a 180 s Prowlarr
+search timeout instead of 60 s, and a nightly retry sweep that starts at most
+two searches a minute instead of up to fifty at once. Both are upstream issue
+#601, and both are real faults this van has hit.
+
+The pin is still 1.2.13 because the patches above are checksum-pinned to the
+minified chunks they edit. Surveyed against the real 1.4.0 arm64 image on the
+Pi, 2026-12-22:
+
+| | 1.2.13 | 1.4.0 |
+| --- | --- | --- |
+| patch anchors found | 5 of 5 | **0 of 5** — re-minified from scratch |
+| chunk filenames | — | **unchanged**, so each patch's home is known |
+| copies of the edition-grouping code | 1 | **37** of 2,271, in **8** identifier spellings |
+
+Three of the five re-derive cheaply, because only identifiers moved
+(`b`→`m`, `er`→`es`, `Y`→`et`, `s`→`i`, `i`→`n`). Worth knowing before anyone
+reads the 1.4.0 release notes and assumes the volume work is done upstream:
+**the volume bug is still there.** 1.4.0 still reads
+
+```js
+if(a.size>1||0===a.size&&null===m)return!1;
+```
+
+which still never compares the release's volume to the requested one. 1.4.0's
+"volumes of one series are no longer merged into one book" fixes works
+*merging* — a different code path — so the guard above is still load-bearing,
+and shipping 1.4.0 without it reintroduces the wrong-book bug in full.
+
+`patchWorks` is the one that costs, and the question of whether it is still
+needed is **answered: yes.** Edition grouping left `works_service` for shared
+module `33614`, and 1.4.0 no longer builds a grouping *key* at all — it decides
+pairwise, in a predicate that returns "these two are different books". Read in
+full, that predicate compares the series (by ASIN or normalised name), the
+parsed `seriesPart`, a `<prefix> Book N` form in the title or subtitle, and a
+trailing number — and **never the language**. So 1.4.0 does not keep German and
+English editions apart on its own, and deleting the patch would merge them.
+
+The obstacle is no longer *what* to patch but *where*. The patch itself gets
+simpler — one clause added to that predicate, rather than appending a language
+component to a key — but turbopack inlines the module into **37** of the 2,271
+chunks, and each copy is minified with its own identifiers. The same clause
+occurs in eight spellings:
+
+```
+if(void 0!==r&&void 0!==i&&r!==i)return!0}if("heal"===r)return!1;
+if(void 0!==t&&void 0!==n&&t!==n)return!0}if("heal"===t)return!1;
+if(void 0!==t&&void 0!==s&&t!==s)return!0}if("heal"===t)return!1;
+   ... and five more (t,i / i,r / r,n / n,t / t,r)
+```
+
+One exact string cannot match 37 copies, and exact strings plus a pinned digest
+that fails closed is this patch file's entire safety property — the reason an
+unreviewed upstream change cannot slip through. Covering them means 37 anchors
+and 37 digests, or a regex that gives the property up. Decide that trade
+deliberately; it is the whole cost of the upgrade.
 | Maintainerr | `maintainerr.frey` | Rule-based library cleanup |
 | Jellystat | `jellystat.frey` | Playback statistics |
 
