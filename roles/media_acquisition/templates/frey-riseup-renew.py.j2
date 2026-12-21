@@ -922,12 +922,62 @@ def locked_main():
         handle.close()
 
 
+def locked_rotate():
+    """Move the tunnel to another endpoint because somebody asked.
+
+    rotate() already existed but nothing could reach it: main() calls it only
+    behind tunnel_is_failing(), so an endpoint Gluetun calls healthy can never
+    be rotated off however badly it is behaving.
+
+    That gap is not hypothetical. Measured 2026-12-21, endpoint
+    89.187.173.174:80 carried 1.1.1.1:443, 8.8.8.8:443, example.com and a
+    Cloudflare challenge for 1337x without a dropped probe, while every packet
+    to AudioBookBay's 176.97.124.219 vanished -- no TCP on 80 or 443, no ICMP,
+    from inside the tunnel. The same host answered HTTP 200 in 0.8s from the
+    Pi itself, one hop outside the tunnel. So the exit blackholes one
+    destination and nothing in this file can see it: `status` printed
+    `healthy`, `verdict: ok`, `failing streak 0` throughout, and the whole
+    audiobook pipeline had been dead for a fortnight behind that verdict.
+
+    Deliberately ignores rotated_recently(). The cooldown exists to stop the
+    automatic path storming through the menu; a person naming this verb has a
+    reason this script cannot probe for, and making them wait four minutes to
+    act on it only hides the evidence they are chasing.
+    """
+    handle = open(LOCK, 'w', encoding='utf-8')
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # A scheduled run owns the lock and may be rebuilding the tunnel
+            # already. Two concurrent rebuilds is the one thing the lock is
+            # there to prevent, so refuse rather than queue.
+            print('busy')
+            return
+        if not have_internet():
+            # Off-grid: every endpoint would fail alike, and rotating would
+            # penalise the whole menu for the uplink's absence.
+            print('offline')
+            return
+        if not still_valid():
+            # An expiring certificate fails on every endpoint. Rotating would
+            # write a profile that cannot authenticate; a plain run renews.
+            print('incomplete')
+            return
+        print(rotate())
+    finally:
+        handle.close()
+
+
 if __name__ == '__main__':
     try:
         # status takes no lock: it must stay answerable while a run owns one,
         # which is exactly when somebody is trying to find out what is wrong.
         if 'status' in sys.argv[1:]:
             status()
+            sys.exit(0)
+        if 'rotate' in sys.argv[1:]:
+            locked_rotate()
             sys.exit(0)
         locked_main()
     except Exception as exc:
