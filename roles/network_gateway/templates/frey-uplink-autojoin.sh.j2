@@ -28,6 +28,7 @@ UPLINK="{{ network_gateway.upstream.interface }}"
 DOWNSTREAM="{{ network_gateway.downstream.interface }}"
 DECLARED_PREFIX="{{ network_gateway.upstream.connection_prefix }}"
 OPEN_PREFIX="{{ network_gateway.upstream.autojoin_open.profile_prefix }}"
+SAVED_PREFIX="{{ network_gateway.upstream.saved_prefix }}"
 MIN_SIGNAL="{{ network_gateway.upstream.autojoin_open.min_signal }}"
 MAX_PROFILES="{{ network_gateway.upstream.autojoin_open.max_profiles }}"
 FAIL_TTL="{{ network_gateway.upstream.autojoin_open.failure_backoff_seconds }}"
@@ -56,6 +57,27 @@ DENY_PATTERNS=(
 )
 
 log() { logger -t frey-uplink-autojoin -- "$1"; echo "$1"; }
+
+# The three kinds of profile this script may touch. Anything else on the host
+# belongs to somebody else - FreyHub above all - and is never modified here.
+#
+#   OPEN_PREFIX     opportunistic, autoconnect always disabled, selected here
+#   DECLARED_PREFIX from the vault, autoconnect handled by NetworkManager
+#   SAVED_PREFIX    joined on site by `frey-wifi join`, autoconnect enabled
+#
+# Saved profiles behave like declared ones: NetworkManager connects them on
+# its own, so they can go bad the same way and need the same recovery. Left
+# out of these tests a dead saved network is never abandoned, which is the
+# exact squat the unusable_grace_seconds window exists to end.
+is_managed_profile() {
+  [[ "$1" == "${OPEN_PREFIX}-"* || "$1" == "${DECLARED_PREFIX}-"* || "$1" == "${SAVED_PREFIX}-"* ]]
+}
+
+# Profiles NetworkManager will reconnect by itself, and which therefore have
+# to have autoconnect paused rather than merely being disconnected.
+is_autoconnecting_profile() {
+  [[ "$1" == "${DECLARED_PREFIX}-"* || "$1" == "${SAVED_PREFIX}-"* ]]
+}
 
 # nmcli --terse escapes a literal colon inside a value as '\:'. Asking for SSID
 # LAST means everything from the third field on is the SSID, however many
@@ -187,10 +209,10 @@ if [ -n "${state_num}" ] && [ "${state_num}" -ge 40 ] && [ "${state_num}" -le 10
   if [ "${state_num}" = 100 ]; then
     profile="$(nmcli -g GENERAL.CONNECTION device show "${UPLINK}" 2>/dev/null || true)"
     connectivity="unknown"
-    if [ "${UNUSABLE_GRACE}" -gt 0 ] && [[ "${profile}" == "${OPEN_PREFIX}-"* || "${profile}" == "${DECLARED_PREFIX}-"* ]]; then
+    if [ "${UNUSABLE_GRACE}" -gt 0 ] && is_managed_profile "${profile}"; then
       connectivity="$(nmcli networking connectivity check 2>/dev/null || true)"
     fi
-    if [[ "${profile}" == "${OPEN_PREFIX}-"* || "${profile}" == "${DECLARED_PREFIX}-"* ]] && { [ "${connectivity}" = limited ] || [ "${connectivity}" = none ]; }; then
+    if is_managed_profile "${profile}" && { [ "${connectivity}" = limited ] || [ "${connectivity}" = none ]; }; then
       ssid="$(nmcli -g 802-11-wireless.ssid connection show "${profile}" 2>/dev/null || true)"
       key="$(ssid_key "${ssid}")"
       now="$(date +%s)"
@@ -198,7 +220,7 @@ if [ -n "${state_num}" ] && [ "${state_num}" -ge 40 ] && [ "${state_num}" -le 10
       if [ "${old_key}" != "${key}" ] || ! [[ "${since}" =~ ^[0-9]+$ ]] || [ "${since}" -gt "${now}" ]; then
         printf '%s %s\n' "${key}" "${now}" > "${health_file}"
       elif [ -n "${ssid}" ] && [ $((now - since)) -ge "${UNUSABLE_GRACE}" ]; then
-        if [[ "${profile}" == "${DECLARED_PREFIX}-"* ]]; then
+        if is_autoconnecting_profile "${profile}"; then
           uuid="$(nmcli -g connection.uuid connection show "${profile}" 2>/dev/null || true)"
           auto="$(nmcli -g connection.autoconnect connection show "${profile}" 2>/dev/null || true)"
           if [[ ! "${uuid}" =~ ^[0-9a-fA-F-]{36}$ ]] || [ "${auto}" != yes ]; then
@@ -246,12 +268,16 @@ fi
 
 # Declared profiles are NetworkManager's job, not ours. Collect their SSIDs so
 # a vault network is never shadowed by an opportunistic profile for it.
+# Matched on the prefix rather than with `grep -F "${DECLARED_PREFIX}"`, which
+# matched the prefix ANYWHERE in a profile name and so counted unrelated
+# connections as declared.
 declared_ssids=()
 while IFS= read -r name; do
   [ -n "${name}" ] || continue
+  is_autoconnecting_profile "${name}" || continue
   ssid="$(nmcli -g 802-11-wireless.ssid connection show "${name}" 2>/dev/null || true)"
   [ -n "${ssid}" ] && declared_ssids+=("${ssid}")
-done < <(nmcli -g NAME connection show 2>/dev/null | grep -F "${DECLARED_PREFIX}" || true)
+done < <(nmcli -g NAME connection show 2>/dev/null)
 
 is_declared() {
   local want="$1" s

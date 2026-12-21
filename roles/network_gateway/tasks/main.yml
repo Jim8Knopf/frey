@@ -368,6 +368,18 @@
     mode: "0755"
   tags: [network, gateway, uplink, wifi_recovery]
 
+# Joining a network on site needed either a vault edit and a deploy - which
+# needs the uplink that is missing - or luck with the open-network selector.
+- name: Install the on-site Wi-Fi join helper
+  ansible.builtin.template:
+    src: frey-wifi.sh.j2
+    dest: /usr/local/sbin/frey-wifi
+    owner: root
+    group: root
+    mode: "0755"
+  when: network_gateway.upstream.enabled | bool
+  tags: [network, gateway, uplink, wifi_recovery]
+
 # ---------------------------------------------------------------------
 # Opportunistic open Wi-Fi autojoin.
 #

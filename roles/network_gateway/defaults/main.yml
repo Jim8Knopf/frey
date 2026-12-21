@@ -18,6 +18,18 @@ network_gateway:
     enabled: true
     interface: wlan1
     connection_prefix: frey-uplink
+    # Networks joined on site with `frey-wifi join`, which connects now AND
+    # remembers for next time. A THIRD prefix, deliberately: a profile under
+    # connection_prefix is DELETED by the prune step unless it is in
+    # `networks`, so the next deploy would erase it; and one under
+    # autojoin_open.profile_prefix has its autoconnect disabled on every
+    # autojoin run, so it would never connect by itself again. Neither
+    # failure says anything - the network is simply gone next time.
+    saved_prefix: frey-saved
+    # Above the opportunistic open profiles (-10) and above a one-off venue,
+    # below the phone hotspot: a hotspot is only on when it was deliberately
+    # turned on, which is a clear signal the other network is not wanted.
+    saved_priority: 20
     route_metric: 100
     country: NZ
     powersave: false
