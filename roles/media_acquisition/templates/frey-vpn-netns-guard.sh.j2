@@ -68,6 +68,25 @@
 # this inventory - failing every check with
 # `Page.goto: Target page, context or browser has been closed`, and earning a
 # fresh 24-hour ban on each retry.
+#
+# The solver arm watches three things, because each misses a case the others
+# catch: pids against their cap, memory against its cap, and the container's
+# own healthcheck.
+#
+# Memory is there because a cap does not kill. Measured 2026-12-08, Byparr
+# held 99.5% of its 2 GiB cgroup with 103,589 `max` reclaim events and
+# `oom_kill 0` - nothing killed it, so `restart: unless-stopped` never applied
+# and it starved in place for seventeen hours. One browser holding an enormous
+# page fills memory without filling the pid table and still answers /docs in
+# milliseconds, so neither of the other two arms would see it.
+#
+# And that one is not confined to the container. With host RAM exhausted and
+# the only swap device - 2 GiB of zram, which is compressed RAM, not disk -
+# already full, the kernel had nowhere to overflow to and evicted file-backed
+# pages instead; they refault on the next touch, giving ~230 MB/s of reads,
+# 70% iowait and 0% idle on a Pi that was otherwise doing nothing. What the
+# van saw was video that would not play: Jellyfin managed 0.12-0.44x realtime
+# on a file it handles at 0.86x when the host is idle.
 # =============================================================================
 set -uo pipefail
 
@@ -99,8 +118,15 @@ SOLVER="{{ media_acquisition.services.byparr.container_name | default('byparr') 
 SOLVER=""
 {% endif %}
 SOLVER_PIDS_PCT="{{ media_acquisition.netns_guard.solver_pids_pct | default(80) }}"
+SOLVER_MEM_PCT="{{ media_acquisition.netns_guard.solver_memory_pct | default(97) }}"
+SOLVER_MEM_CHECKS="{{ media_acquisition.netns_guard.solver_memory_checks | default(3) }}"
 SOLVER_WEDGED="${STATE_DIR}/solver-wedged"
 SOLVER_REPAIRS="${STATE_DIR}/solver-repairs"
+SOLVER_AT_CEILING="${STATE_DIR}/solver-at-ceiling"
+# Consecutive checks the solver has spent against its memory ceiling. Set by
+# update_solver_streak on the heal path and by read_solver_streak on the
+# status path, so `status` can report it without advancing it.
+SOLVER_STREAK=0
 # Prefixed to the /proc and /sys/fs/cgroup paths read below. Overridable only
 # so roles/media_acquisition/tests/test_vpn_netns_guard.py can lay out a fake
 # cgroup tree; nothing in the running system sets it. Same convention as
@@ -163,7 +189,7 @@ stranded_clients() {
 # -----------------------------------------------------------------------------
 
 emit_metrics() {
-  local stranded="$1" state="$2" repairs=0
+  local stranded="$1" state="$2" repairs=0 solver_mem_pct
   [ -d "${METRIC_DIR}" ] || return 0
   [ ! -r "${REPAIR_COUNT}" ] || read -r repairs < "${REPAIR_COUNT}" || repairs=0
   [[ "${repairs}" =~ ^[0-9]+$ ]] || repairs=0
@@ -202,6 +228,17 @@ emit_metrics() {
     echo "# HELP frey_solver_repairs_total Times the guard has recreated a wedged Cloudflare solver."
     echo "# TYPE frey_solver_repairs_total counter"
     echo "frey_solver_repairs_total ${solver_repairs}"
+    # Exported even when it is 0, because the useful reading is the trend: a
+    # streak that climbs toward solver_memory_checks is a leak in progress,
+    # and it is visible here well before anything else reports a fault.
+    echo "# HELP frey_solver_at_ceiling_checks Consecutive checks the solver has spent against its memory cap."
+    echo "# TYPE frey_solver_at_ceiling_checks gauge"
+    echo "frey_solver_at_ceiling_checks ${SOLVER_STREAK}"
+    if solver_mem_pct="$(solver_memory_pct)"; then
+      echo "# HELP frey_solver_memory_ratio Solver cgroup usage as a fraction of its limit."
+      echo "# TYPE frey_solver_memory_ratio gauge"
+      echo "frey_solver_memory_ratio $(awk "BEGIN {printf \"%.4f\", ${solver_mem_pct}/100}")"
+    fi
 {% endif %}
   } > "${METRIC_FILE}.tmp" && mv "${METRIC_FILE}.tmp" "${METRIC_FILE}"
 }
@@ -259,6 +296,78 @@ solver_pids() {
   printf '%s %s\n' "${current}" "${max}"
 }
 
+# The solver's memory use as a whole-number percentage of its own cap, or
+# nothing. Same cgroup-path derivation as solver_pids, for the same reason.
+#
+# WHY MEMORY AS WELL AS PIDS
+#
+# A cap does not kill: measured 2026-12-08, Byparr sat at 99.5% of its 2 GiB
+# cgroup with 103,589 `max` reclaim events and `oom_kill 0`. Nothing killed
+# it, so `restart: unless-stopped` never applied and it starved in place for
+# seventeen hours. The pid arm above catches the common shape of that leak,
+# but a single browser holding one enormous page fills memory without filling
+# the pid cgroup and still answers /docs in milliseconds - so neither the pid
+# arm nor the healthcheck would see it.
+#
+# And the damage is not confined to the container. With host RAM exhausted and
+# the only swap device (2 GiB of zram - compressed RAM, not disk) already
+# full, the kernel had nowhere to overflow and evicted file-backed pages
+# instead; they refaulted immediately, giving ~230 MB/s of reads, 70% iowait
+# and 0% idle. What the van saw was video that would not play.
+solver_memory_pct() {
+  local pid relative base current max
+  pid="$(docker inspect -f '{% raw %}{{.State.Pid}}{% endraw %}' "${SOLVER}" 2>/dev/null)" || return 1
+  [ -n "${pid}" ] && [ "${pid}" != 0 ] || return 1
+  relative="$(sed -n 's#^0::##p' "${SYSROOT}/proc/${pid}/cgroup" 2>/dev/null)" || return 1
+  [ -n "${relative}" ] || return 1
+  base="${SYSROOT}/sys/fs/cgroup${relative}"
+  read -r current < "${base}/memory.current" 2>/dev/null || return 1
+  read -r max < "${base}/memory.max" 2>/dev/null || return 1
+  [[ "${current}" =~ ^[0-9]+$ ]] || return 1
+  # `memory.max` reads the literal string `max` when uncapped, and there is no
+  # ceiling to be parked against then.
+  [[ "${max}" =~ ^[0-9]+$ ]] || return 1
+  [ "${max}" -gt 0 ] || return 1
+  printf '%s\n' "$(((current * 100) / max))"
+}
+
+read_solver_streak() {
+  local streak=0
+  [ ! -r "${SOLVER_AT_CEILING}" ] || read -r streak < "${SOLVER_AT_CEILING}" || streak=0
+  [[ "${streak}" =~ ^[0-9]+$ ]] || streak=0
+  SOLVER_STREAK="${streak}"
+}
+
+# Advances or clears the at-ceiling streak, and leaves it in SOLVER_STREAK.
+#
+# Called ONLY from the heal path, exactly once per timer firing. `status` must
+# never advance it - otherwise running `status` in a loop would manufacture a
+# repair the host never needed, and the one thing this guard must not do is
+# recreate a solver that is merely busy: that drops a solve in flight, and a
+# dropped solve is a failed indexer test, which earns a 24-hour ban.
+#
+# A streak is what separates a leak from a solve. Byparr is EXPECTED to reach
+# for its extra GiB mid-solve, and a real solve was measured at 52-66s, so one
+# sample at the ceiling proves nothing. Three consecutive checks a minute
+# apart cannot be one solve.
+update_solver_streak() {
+  local pct
+  read_solver_streak
+  if [ -z "${SOLVER}" ]; then
+    SOLVER_STREAK=0
+  elif pct="$(solver_memory_pct)" && [ "${pct}" -ge "${SOLVER_MEM_PCT}" ]; then
+    SOLVER_STREAK=$((SOLVER_STREAK + 1))
+  else
+    SOLVER_STREAK=0
+  fi
+  printf '%s\n' "${SOLVER_STREAK}" > "${SOLVER_AT_CEILING}" 2>/dev/null || true
+}
+
+clear_solver_streak() {
+  SOLVER_STREAK=0
+  printf '0\n' > "${SOLVER_AT_CEILING}" 2>/dev/null || true
+}
+
 # Echoes why the solver is wedged and returns 0, or returns 1 if it is fine.
 solver_wedge_reason() {
   local running pids current max health
@@ -279,6 +388,16 @@ solver_wedge_reason() {
       printf 'pids %s/%s, at or past %s%%\n' "${current}" "${max}" "${SOLVER_PIDS_PCT}"
       return 0
     fi
+  fi
+
+  # Then memory, which catches the leak that does not exhaust pids: the cap
+  # throttles instead of killing, so the container never dies and nothing
+  # restarts it. The streak is maintained on the heal path only; see
+  # update_solver_streak for why a single sample must never be enough.
+  if [ "${SOLVER_STREAK}" -ge "${SOLVER_MEM_CHECKS}" ]; then
+    printf 'memory at or past %s%% of its limit for %s consecutive checks\n' \
+      "${SOLVER_MEM_PCT}" "${SOLVER_STREAK}"
+    return 0
   fi
 
   # Then the healthcheck, which catches a wedge that is not about pids. The
@@ -317,6 +436,9 @@ heal_solver() {
     return 1
   fi
   bump_solver_repairs
+  # A fresh container starts from nothing, so the streak must not carry over
+  # and re-trigger on the very next firing.
+  clear_solver_streak
   log "recreated ${SOLVER}"
   return 0
 }
@@ -382,10 +504,12 @@ status() {
   if [ -n "${SOLVER}" ]; then
     local reason pids
     pids="$(solver_pids || true)"
+    local mem
+    mem="$(solver_memory_pct || true)"
     if reason="$(solver_wedge_reason)"; then
       echo "solver ${SOLVER}: WEDGED (${reason})"
     else
-      echo "solver ${SOLVER}: ok${pids:+ (pids ${pids% *}/${pids#* })}"
+      echo "solver ${SOLVER}: ok${pids:+ (pids ${pids% *}/${pids#* })}${mem:+, memory ${mem}% of cap}${mem:+, at-ceiling checks ${SOLVER_STREAK}/${SOLVER_MEM_CHECKS}}"
     fi
   fi
 }
@@ -396,8 +520,10 @@ case "${1:-heal}" in
   # previous run's. Its own exit status is the one that matters, because a
   # stranded client stops every download while a wedged solver only costs the
   # indexers behind it.
-  heal) heal_solver || true; heal ;;
-  status) status ;;
+  # update_solver_streak runs here, before the solver arm, so the streak
+  # advances exactly once per firing no matter which arm acts on it.
+  heal) update_solver_streak; heal_solver || true; heal ;;
+  status) read_solver_streak; status ;;
   *)
     echo "usage: $(basename "$0") {heal|status}" >&2
     exit 2

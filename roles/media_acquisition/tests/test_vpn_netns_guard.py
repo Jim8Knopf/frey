@@ -118,6 +118,24 @@ esac
         (self.cgroup / "pids.current").write_text("%s\n" % current)
         (self.cgroup / "pids.max").write_text("%s\n" % maximum)
 
+    def set_solver_memory(self, percent, maximum=2 * 1024**3):
+        """Place the solver's memory cgroup at `percent` of `maximum`.
+
+        maximum=None writes the literal string `max`, which is what an
+        uncapped cgroup really reads and which no percentage applies to.
+        """
+        if maximum is None:
+            (self.cgroup / "memory.max").write_text("max\n")
+            (self.cgroup / "memory.current").write_text("%s\n" % (2 * 1024**3))
+            return
+        (self.cgroup / "memory.max").write_text("%s\n" % maximum)
+        (self.cgroup / "memory.current").write_text(
+            "%s\n" % (maximum * percent // 100))
+
+    def streak(self):
+        path = self.state / "solver-at-ceiling"
+        return int(path.read_text().strip()) if path.exists() else 0
+
     # -- helpers ----------------------------------------------------------
 
     def place(self, mapping, target=None):
@@ -367,6 +385,100 @@ esac
         self.set_solver_pids(9000, "max")
         self.run_guard()
         self.assertEqual(self.recreated(), [])
+
+    # -- the solver's memory arm ------------------------------------------
+    #
+    # The same leak seen through memory rather than pids. A cap does not kill:
+    # measured 2026-12-08 Byparr held 99.5% of its 2 GiB with 103,589 reclaim
+    # events and `oom_kill 0`, so nothing restarted it and it starved in place
+    # for seventeen hours while the HOST paid - zram swap full, page cache
+    # evicted, ~230 MB/s of refaults, 70% iowait, and video that would not
+    # play.
+    #
+    # The negative cases below matter more than the positive one. Byparr is
+    # EXPECTED to reach for its extra GiB mid-solve, and a solve takes 52-66s;
+    # recreating it then drops that solve, which fails an indexer test and
+    # earns a 24-hour ban.
+
+    def test_one_sample_at_the_memory_ceiling_does_not_recreate(self):
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.set_solver_memory(99)
+        self.run_guard()
+        self.assertEqual(self.recreated(), [])
+        self.assertEqual(self.streak(), 1)
+
+    def test_memory_at_the_ceiling_recreates_only_after_three_checks(self):
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.set_solver_memory(99)
+        self.run_guard()
+        self.run_guard()
+        self.assertEqual(self.recreated(), [], "recreated before the third check")
+        self.run_guard()
+        self.assertEqual(self.recreated(), ["byparr"])
+        self.assertEqual(self.metric("frey_solver_wedged"),
+                         "frey_solver_wedged 1")
+        self.assertEqual(self.metric("frey_solver_repairs_total"),
+                         "frey_solver_repairs_total 1")
+
+    def test_the_streak_resets_when_memory_falls_back(self):
+        """Two checks at the ceiling then one below must not leave the guard
+        one check away from a recreate forever."""
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.set_solver_memory(99)
+        self.run_guard()
+        self.run_guard()
+        self.assertEqual(self.streak(), 2)
+        self.set_solver_memory(40)
+        self.run_guard()
+        self.assertEqual(self.streak(), 0)
+        self.run_guard()
+        self.run_guard()
+        self.assertEqual(self.recreated(), [])
+
+    def test_the_streak_is_cleared_after_a_recreate(self):
+        """A fresh container starts from nothing, so the streak must not carry
+        over and re-trigger on the very next firing."""
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.set_solver_memory(99)
+        for _ in range(3):
+            self.run_guard()
+        self.assertEqual(self.recreated(), ["byparr"])
+        self.assertEqual(self.streak(), 0)
+
+    def test_status_never_advances_the_streak(self):
+        """`status` must change nothing. Were it to advance the streak,
+        running it in a loop would manufacture a recreate the host never
+        needed - and that recreate drops a solve in flight."""
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.set_solver_memory(99)
+        for _ in range(6):
+            self.run_guard("status")
+        self.assertEqual(self.streak(), 0)
+        self.assertEqual(self.recreated(), [])
+
+    def test_an_unlimited_memory_cgroup_is_not_read_as_wedged(self):
+        """`memory.max` reads the literal string `max` when uncapped, and no
+        percentage applies to that."""
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.set_solver_memory(99, maximum=None)
+        for _ in range(4):
+            self.run_guard()
+        self.assertEqual(self.recreated(), [])
+
+    def test_memory_below_the_threshold_never_trips(self):
+        self.place(self.all_together())
+        self.set_solver_pids(5, 1024)
+        self.set_solver_memory(80)
+        for _ in range(5):
+            self.run_guard()
+        self.assertEqual(self.recreated(), [])
+        self.assertEqual(self.streak(), 0)
 
     def test_a_stopped_solver_is_never_started(self):
         """frey-media-gate stops parts of this stack on purpose when the van

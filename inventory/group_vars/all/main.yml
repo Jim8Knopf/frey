@@ -69,7 +69,21 @@ frey:
       - identity
       - silverbullet
       - immich
-      - local_ai
+      # local_ai retired 2026-12-08. It stays in `available` below, so
+      # re-enabling it is this one line - but do not do that without
+      # re-measuring the host's memory first.
+      #
+      # It held 3.85 GiB resident plus all 2 GiB of the host's zram swap, and
+      # in its entire life served zero requests. The cost was not the GiB on
+      # its own: with swap permanently full there was no overflow left, so
+      # when one leaking container (Byparr) filled RAM the kernel could only
+      # evict page cache, which refaulted at ~230 MB/s and took the host to
+      # 70% iowait and 0% idle. Video would not play. See
+      # docs/LOCAL_AI_RIGHTSIZING.md.
+      #
+      # De-registering stops it DEPLOYING, not RUNNING. The teardown is
+      # playbooks/local_ai_retire.yml, which must be run once on a host that
+      # has already deployed it.
       - media_acquisition
       - media_library
       - wifi_portal

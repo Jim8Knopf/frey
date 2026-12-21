@@ -767,6 +767,42 @@ frey-vpn-netns-guard status     # now also reports the solver and its pid count
   stack on purpose when the van is off-grid. New metrics:
   `frey_solver_wedged` and `frey_solver_repairs_total`.
 
+#### The third arm: memory, because a cap does not kill
+
+The same leak arrives through memory as well, and the two do not always come
+together — one browser holding an enormous page fills the cgroup without
+filling the pid table, and keeps answering `/docs` in milliseconds, so neither
+the pid arm nor the healthcheck sees it.
+
+**`oom_kill 0` is the whole problem.** Measured 2026-12-08, Byparr held 99.5%
+of its 2 GiB with **103,589** `max` reclaim events and no kills at all.
+Nothing killed it, so `restart: unless-stopped` never applied, and it starved
+in place for **seventeen hours**.
+
+And the cost landed on the *host*, not the container. With RAM exhausted and
+the only swap device — 2 GiB of **zram**, which is compressed RAM, not disk —
+already full, the kernel had nowhere to overflow to and evicted file-backed
+pages instead. Those refault on the next touch: **~230 MB/s** of reads, **70%
+iowait**, **0% idle**, 12–17 processes blocked. What the van saw was **video
+that would not play** — Jellyfin managed 0.12–0.44x realtime on a file it
+handles at 0.86x when the host is idle. The symptom appeared in a module that
+was not at fault, which is the part worth carrying forward.
+
+So `solver_memory_pct: 97` trips the same recreate — but only after
+`solver_memory_checks: 3` **consecutive** checks. That number is the safety
+property, not a tuning knob: Byparr is *expected* to reach for its extra GiB
+mid-solve, and a real solve was measured at 52–66s, so a single sample proves
+nothing. Three checks a minute apart cannot be one solve, and recreating a
+merely-busy solver drops that solve — which fails an indexer test, which earns
+a 24-hour ban.
+
+The streak advances on the `heal` path only. `status` reports it without
+touching it, so running `status` in a loop can never manufacture a repair, and
+it is cleared after every recreate so a fresh container cannot inherit it.
+Metrics: `frey_solver_at_ceiling_checks` (exported even at 0 — the useful
+reading is the trend toward the threshold, visible well before anything else
+reports a fault) and `frey_solver_memory_ratio`.
+
 And **the gate no longer tests an indexer whose solver is down.** A test that
 cannot pass is not a test, it is a 24-hour ban. The skip is narrow —
 everything that does not need the solver still revalidates and still clears
@@ -1191,7 +1227,7 @@ run retries the moment DNS returns instead of waiting out
 
 **The Pi 5 has no video encoder**, so every Jellyfin transcode is software and
 competes with the gateway for CPU. Which codec a release carries decides
-whether a play is free or expensive, and the two problem codecs are *not*
+whether a play is free or expensive, and the problem codecs are *not*
 treated alike:
 
 | codec | Pi 5 hardware | policy | score |
@@ -1199,12 +1235,39 @@ treated alike:
 | H.264 | decode | preferred | 0 (wins on the language score alone) |
 | HEVC / x265 | **decode works** | penalised, not banned | −200 |
 | AV1 | none at all | effectively rejected | −10000 |
+| VC-1 | none at all, **and no client direct-plays it** | effectively rejected | −10000 |
 
 HEVC direct-plays to a TV or a Jellyfin app; only browsers cannot take it and
 force a transcode. AV1 has no hardware decode here at all. And banning both
 would have been actively harmful: measured 2026-12-07, the **only** 1080p
 releases of Merlin on the configured indexers were x265 and AV1, so a blanket
 reject would have made 65 wanted episodes permanently unobtainable.
+
+**VC-1 is the worst case on this host, and it is worth knowing why.** It is
+the one codec that forces *both* a software decode and a software encode on
+every client, because nothing decodes it in hardware here and no browser or TV
+app will take it. Measured 2026-12-08 on an otherwise **idle** Pi, a 1080p
+VC-1 BluRay REMUX transcoded at **0.86x realtime** — 21 fps against the 23.976
+the stream needs. While the host was starved of memory the same file managed
+**0.12–0.44x**. Below 1.0x there is no buffer depth that hides it: playback
+stalls, the viewer seeks, and every seek restarts the transcode from scratch —
+eight abandoned transcodes in half an hour, in the one case that reached the
+library.
+
+This is the whole reason the policy exists: of 187 files in the library exactly
+**one** was VC-1, and it was the first one somebody tried to watch. Rejecting
+it costs nothing and bans no release anyone would want. Note that the
+`\bVC[-. ]?1\b` pattern is anchored specifically to stay off H.264 — `AVC` and
+`AVC-1080p` both contain `VC`, and a looser pattern would quietly reject the
+codec the policy most wants.
+
+A VC-1 file already on disk is **not** fixed by any of this; the policy only
+governs what gets grabbed next. Worse, Radarr will not replace it on its own:
+`Remux-1080p` outranks the `HD-1080p` profile's `Bluray-1080p` cutoff, so a
+WEB-DL reads as a downgrade and is refused. Replacing it means deleting the
+file, or dropping `Remux-1080p` from the profile — or play it in a client that
+decodes VC-1 locally (VLC, Jellyfin Media Player) so Jellyfin streams the file
+untouched.
 
 **The arithmetic matters**, because custom format scores are additive with the
 language scores and the profile minimum is 0:
@@ -1214,6 +1277,7 @@ English (+500) + x265 (-200) =  +300  -> allowed, ranked below H.264
 German  (+300) + x265 (-200) =  +100  -> allowed
 no language match + x265     =  -200  -> rejected
 anything        + AV1        < -9000  -> rejected
+anything        + VC-1       < -9000  -> rejected
 ```
 
 Raising the x265 penalty past the primary language score silently turns a
