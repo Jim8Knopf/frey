@@ -140,14 +140,28 @@ cost is real and worth knowing before changing it again:
 
 - **~1.1 GB of model to download** (369 MB visual weights, 736 MB textual),
   so it needs an uplink, and the textual half is the big one.
-- **Roughly 4x the CPU per asset.** ViT-B-16 reads 196 patches per image where
-  ViT-B-32 read 49, on a host whose ML container is capped at three of four
-  cores so FreyHub keeps working.
+- **Four times the patches per image.** ViT-B-16 reads 196 where ViT-B-32 read
+  49, on a host whose ML container is capped at three of four cores so FreyHub
+  keeps working.
 - **A full re-index**, driven by `scripts/immich-reprocess.sh smartSearch
   --force`. Smart search returns nothing useful for the assets not yet
   re-encoded, so it is in-progress rather than broken.
 
-Do it parked, with an uplink, and expect it to run overnight.
+Measured here on 2026-12-22, 13,173 assets: **73 assets/min, 2h51m**, steady
+from first to last with `concurrency: 1` and one job active throughout. Host
+load stayed near 2.0 of 4 and video kept playing, which is the whole reason
+the cap and the concurrency are set where they are. Do it parked, with an
+uplink.
+
+**Warm the model before queueing anything.** The download is the dangerous
+part, not the encoding: a job that arrives while the model is still being
+fetched gets HTTP 500 and Immich *discards* it, so queueing 13k jobs against
+a half-downloaded model throws most of them away silently. Fetch and prove it
+first - the deploy-time check reports the model files, and a `clip` request
+against the ML service proves it loads - then queue. Done in that order this
+re-index logged zero failed jobs. Note that the fetch outlives the request
+that triggered it: the HTTP call timed out after an hour while the download
+carried on to completion, so judge it by the files on disk, not the response.
 
 ### `model_revision` is the tripwire
 
