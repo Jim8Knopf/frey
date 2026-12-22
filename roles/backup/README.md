@@ -101,10 +101,18 @@ sudo frey-backup verify         # restic check
 sudo frey-backup restore-test   # restore a database and prove it opens
 sudo frey-backup status         # what is in the repository
 
+sudo frey-backup-offsite login  # ONE-TIME, interactive: 2FA code goes here
 sudo frey-backup-offsite push   # mirror now, if the uplink allows
-sudo frey-backup-offsite status # gate verdict, last success, remote quota
+sudo frey-backup-offsite status # login state, gate verdict, remote quota
 sudo frey-backup-offsite check  # what differs, changing nothing
 ```
+
+**Nothing pushes until `login` has been run once.** The `internxt` backend
+refuses to start without a stored account mnemonic and token, and neither can
+be derived from the password — they come back from a real login, which is also
+the only place a two-factor code can be demanded. After that one code the
+token refreshes itself and the timer is unattended. `status` prints
+`login: done`.
 
 ## Validation
 

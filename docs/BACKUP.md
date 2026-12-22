@@ -22,12 +22,46 @@ vault_internxt_email: "you@example.com"
 vault_internxt_password: "..."
 ```
 
-Then deploy and check:
+Then deploy, log in once, and check:
 
 ```bash
 ansible-playbook playbooks/site.yml --tags backup
+ssh ansible@10.20.0.1                      # an interactive session
+sudo frey-backup-offsite login             # type the 2FA code if asked
 scripts/backup-check.sh
 ```
+
+### The login is one interactive step, and it cannot be skipped
+
+An email and a password are not enough for the `internxt` backend. It refuses
+to start without a stored account **mnemonic** and OAuth token:
+
+```
+mnemonic is required - please run: rclone config reconnect internxt:
+```
+
+Neither can be derived from the password — both come back from a real login,
+which is also the only place a two-factor code can be demanded. So the role
+writes a *scaffold* (type, email, obscured password) and
+`frey-backup-offsite login` completes it.
+
+**Two-factor authentication is therefore fine, and costs one code, once.** The
+login stores the mnemonic and a token, clears the code, and the token then
+refreshes itself against `gateway.internxt.com`. The timer runs unattended
+from then on. `frey-backup-offsite status` prints `login: done` once it has
+happened, and nothing pushes before that — the gate reports `credentials`
+rather than retrying every half hour against a remote that cannot work.
+
+If re-authorising ever becomes a recurring chore, the **Internxt CLI** is the
+way out: its `internxt login` takes `-t/--twofactortoken` (env `INXT_OTPTOKEN`),
+which is the TOTP *secret* rather than a code, so it can re-authenticate with
+no human present. It serves WebDAV, so that means
+`backup_remote.type: webdav` — at the cost of Node ≥ 22.13 and a daemon on the
+Pi, plus WebDAV's own gaps. Worth knowing about; not worth starting with.
+
+Note that `internxt/rclone` on GitHub is the fork the backend was *developed*
+in and is now behind upstream (no `2fa_code`, no `bucket`). The role pins
+upstream 1.76.0 deliberately.
 
 The first local backup reads about 110 GB and takes hours; the timer picks it
 up at 03:30. The first offsite push is the same 110 GB over campground Wi-Fi
@@ -179,7 +213,7 @@ the backup that rebuilds Frey.
 3. **Pull the repository back from Internxt.** The local repository is gone
    with the old drive, so fetch it before anything else:
    ```bash
-   sudo frey-backup-offsite config          # write /etc/frey/rclone.conf
+   sudo frey-backup-offsite login           # interactive; 2FA code if asked
    sudo rclone --config /etc/frey/rclone.conf \
         copy internxt:frey/restic /opt/frey/backup/repo --progress
    ```

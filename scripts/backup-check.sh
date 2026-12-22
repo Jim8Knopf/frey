@@ -235,6 +235,18 @@ if [ -z "${offsite_status}" ]; then
 else
   gate="$(printf '%s\n' "${offsite_status}" | sed -n 's/^gate: *//p' | tr -d ' ')"
   last="$(printf '%s\n' "${offsite_status}" | sed -n 's/^last success: *//p')"
+  login="$(printf '%s\n' "${offsite_status}" | sed -n 's/^login: *//p')"
+
+  # The `internxt` backend will not start without a stored mnemonic, which
+  # only an interactive login produces. Checked before the gate, because an
+  # unusable uplink is normal here and this is not - and because the symptom
+  # is otherwise a generic transfer error that says nothing about the one
+  # action that fixes it.
+  case "${login}" in
+    done) pass "logged in to the remote" ;;
+    "") warn "logged in to the remote" "not reported - old script version?" ;;
+    *) fail "logged in to the remote" "run: sudo frey-backup-offsite login" ;;
+  esac
   case "${gate}" in
     ok) pass "uplink gate" "usable" ;;
     metered) warn "uplink gate" "metered - holding back on purpose" ;;
