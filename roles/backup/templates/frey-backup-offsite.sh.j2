@@ -42,9 +42,12 @@
 #
 # RUN IT BY HAND
 #
+#   frey-backup-offsite login     # ONE-TIME, interactive: log in to Internxt.
+#                                 # This is where a two-factor code is typed.
+#                                 # Nothing pushes until it has been run once.
 #   frey-backup-offsite push      # mirror now, if the uplink allows
 #   frey-backup-offsite status    # gate state, remote quota, what is pending
-#   frey-backup-offsite config    # rewrite /etc/frey/rclone.conf
+#   frey-backup-offsite config    # write the scaffold; keeps an existing login
 #   frey-backup-offsite check     # compare local and remote without changing
 #
 set -uo pipefail
@@ -137,9 +140,40 @@ gate_reason() {
 # that authenticates as the literal string "-". That fails later, at transfer
 # time, with an error about credentials and nothing about the real cause. So
 # refuse to write the file at all unless there is a password to write.
+#
+# AN EMAIL AND A PASSWORD ARE NOT ENOUGH FOR THE `internxt` BACKEND.
+#
+# It refuses to start without a stored account `mnemonic` and OAuth token:
+#
+#   mnemonic is required - please run: rclone config reconnect internxt:
+#
+# Neither can be derived from the password - they come back from a real login,
+# which is also where a two-factor code is demanded. So what this function
+# writes for `internxt` is a SCAFFOLD, not a working remote, and
+# `frey-backup-offsite login` completes it once by hand. Afterwards the token
+# refreshes itself against Internxt's gateway and nothing further is needed.
+#
+# That is also why this must never rewrite a stanza that already holds a
+# mnemonic: doing so would throw away the one part of the config a human had
+# to be present for, and the next push would fail asking for it again.
 # -----------------------------------------------------------------------------
+
+# Has the one-time login been completed? `webdav` and `s3` need no such step,
+# so they are authorized as soon as the file exists.
+remote_is_authorized() {
+  [ -s "${RCLONE_CONFIG_FILE}" ] || return 1
+  case "${REMOTE_TYPE}" in
+    internxt) grep -q '^mnemonic *=' "${RCLONE_CONFIG_FILE}" ;;
+    *) return 0 ;;
+  esac
+}
+
 write_rclone_config() {
   local obscured
+  if remote_is_authorized; then
+    log "remote ${REMOTE_NAME} is already logged in; leaving its config alone"
+    return 0
+  fi
   case "${REMOTE_TYPE}" in
     internxt | webdav)
       if [ -z "${INTERNXT_EMAIL:-}" ] || [ -z "${INTERNXT_PASSWORD:-}" ]; then
@@ -164,7 +198,8 @@ write_rclone_config() {
   umask 077
   {
     echo "# Managed by Ansible role: backup, written by frey-backup-offsite."
-    echo "# Do not edit: rewritten whenever the credentials change."
+    echo "# rclone appends mnemonic, token and bucket here at login; this file"
+    echo "# is then left alone. To start over: frey-backup-offsite login."
     echo "[${REMOTE_NAME}]"
     case "${REMOTE_TYPE}" in
       internxt)
@@ -200,6 +235,36 @@ write_rclone_config() {
 
 ensure_rclone_config() {
   [ -s "${RCLONE_CONFIG_FILE}" ] || write_rclone_config
+}
+
+# -----------------------------------------------------------------------------
+# THE ONE-TIME LOGIN
+#
+# Interactive on purpose: with two-factor authentication on the account, this
+# is where the code is typed, and there is nowhere else it could be. It is
+# needed exactly once - the login stores a mnemonic and a token, and the token
+# then refreshes itself against gateway.internxt.com, so the timer runs
+# unattended from here on.
+#
+# If re-authorising ever becomes a recurring chore, the Internxt CLI's own
+# `login` takes the TOTP *secret* (`-t`, or INXT_OTPTOKEN) rather than a code
+# and can therefore re-authenticate unattended. That path serves WebDAV, so it
+# means backup_remote.type: webdav. See docs/BACKUP.md.
+# -----------------------------------------------------------------------------
+do_login() {
+  ensure_rclone_config || return 1
+  if [ ! -t 0 ]; then
+    log "FATAL: login needs a terminal - run it over an interactive ssh session"
+    return 1
+  fi
+  echo "Logging in to ${REMOTE_NAME}. Enter the two-factor code if asked."
+  rclone --config "${RCLONE_CONFIG_FILE}" config reconnect "${REMOTE_NAME}:" || return 1
+  if remote_is_authorized; then
+    echo "login complete - the timer will push on its own from now on"
+    return 0
+  fi
+  log "login reported success but stored no mnemonic"
+  return 1
 }
 
 rclone_common=()
@@ -257,6 +322,15 @@ push() {
 
   repo_is_sane || { write_metrics 0 precondition; return 1; }
   ensure_rclone_config || { write_metrics 0 credentials; return 1; }
+  # Refuse rather than retry every half hour against a remote that cannot
+  # work. Without this the journal fills with the backend's own
+  # "mnemonic is required" and the gate reports a generic error, which says
+  # nothing about the one action that fixes it.
+  if ! remote_is_authorized; then
+    log "not logged in to ${REMOTE_NAME} - run: sudo frey-backup-offsite login"
+    write_metrics 0 credentials
+    return 1
+  fi
   build_rclone_args
 
   date +%s > "${LAST_ATTEMPT_FILE}"
@@ -391,6 +465,11 @@ show_status() {
   local reason
   reason=$(gate_reason) || true
   echo "remote:        ${DEST} (type ${REMOTE_TYPE})"
+  if remote_is_authorized; then
+    echo "login:         done"
+  else
+    echo "login:         NOT DONE - run: sudo frey-backup-offsite login"
+  fi
   echo "connectivity:  $(uplink_connectivity)"
   echo "metered:       $(uplink_is_metered && echo yes || echo no)"
   echo "gate:          ${reason}"
@@ -400,7 +479,7 @@ show_status() {
   else
     echo "last success:  never"
   fi
-  if [ "${reason}" = "ok" ] && ensure_rclone_config; then
+  if [ "${reason}" = "ok" ] && remote_is_authorized && ensure_rclone_config; then
     build_rclone_args
     echo
     echo "remote quota:"
@@ -422,10 +501,11 @@ case "${1:-push}" in
     push
     ;;
   status) show_status ;;
+  login) do_login ;;
   config) write_rclone_config ;;
   check) check_remote ;;
   *)
-    echo "usage: $(basename "$0") {push|status|config|check}" >&2
+    echo "usage: $(basename "$0") {push|login|status|config|check}" >&2
     exit 64
     ;;
 esac
