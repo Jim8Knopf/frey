@@ -84,10 +84,19 @@
 
 - name: Record the installed rclone version
   ansible.builtin.set_fact:
+    # THE DEFAULT HAS TO SIT BEFORE `first`, NOT AFTER IT.
+    #
+    # regex_search returns None when it does not match, and `first` cannot
+    # iterate None - it raises "'NoneType' object is not iterable" and the
+    # whole role stops, before rclone is installed and before any script is
+    # deployed. A default applied after `first` never gets the chance to run.
+    #
+    # The no-match case is not an edge case either: it is the FIRST DEPLOY on
+    # any host, where rclone is absent and `rclone version` prints nothing.
     backup_rclone_version: >-
-      {{ (backup_rclone_version_raw.stdout | default('')
-          | regex_search('rclone v([0-9]+\.[0-9]+\.[0-9]+)', '\1')
-          | first) | default('0.0.0', true) }}
+      {{ backup_rclone_version_raw.stdout | default('')
+         | regex_search('rclone v([0-9]+\.[0-9]+\.[0-9]+)', '\1')
+         | default(['0.0.0'], true) | first }}
   tags: [backup]
 
 # Deliberately not the Debian package. Debian 13 ships rclone 1.60 and the
@@ -110,11 +119,21 @@
       # backup is the half that matters and needs nothing from the internet.
       failed_when: false
 
+    # `failed_when: false` above forces .failed to false whatever happened, so
+    # it says nothing about whether the download worked. `dest` is the honest
+    # signal: get_url sets it only when a file actually landed.
+    #
+    # This is non-fatal for the same reason the download is. A van parked with
+    # no uplink must still get the local backup deployed, and an apt failure
+    # here would abort the role before a single script reached the Pi - which
+    # is precisely the shape of the bug this commit fixes.
     - name: Install the pinned rclone package
       ansible.builtin.apt:
         deb: "{{ backup_rclone_download.dest }}"
         state: present
-      when: backup_rclone_download is succeeded and not backup_rclone_download.failed
+      when: backup_rclone_download.dest is defined
+      register: backup_rclone_install
+      failed_when: false
 
     - name: Remove the downloaded package
       ansible.builtin.file:
@@ -129,10 +148,12 @@
 
     - name: Record the rclone version after installing
       ansible.builtin.set_fact:
+        # Same guard as the first reading: default BEFORE first, because a
+        # download that never arrived leaves rclone still absent here.
         backup_rclone_version: >-
-          {{ (backup_rclone_version_raw.stdout | default('')
-              | regex_search('rclone v([0-9]+\.[0-9]+\.[0-9]+)', '\1')
-              | first) | default('0.0.0', true) }}
+          {{ backup_rclone_version_raw.stdout | default('')
+             | regex_search('rclone v([0-9]+\.[0-9]+\.[0-9]+)', '\1')
+             | default(['0.0.0'], true) | first }}
 
 # Reported rather than asserted: an offsite push that cannot run yet is a
 # degraded backup, not a broken deploy, and failing here would block the local
