@@ -50,7 +50,26 @@ network_gateway:
       # Set to 0 to keep connected even when connectivity checks fail.
       # Captive portals and unknown connectivity are never abandoned.
       unusable_grace_seconds: 900
-      interval_seconds: 120
+      # This timer is also what drives SCANNING, which is what bounds how long
+      # a newly-appeared known network stays unnoticed. NetworkManager only
+      # ever auto-connects to an SSID it has seen in a recent scan, and it
+      # backs its own scanning right off while idle, so in practice nothing
+      # looks for a network between runs of this unit.
+      #
+      # At 120 that meant switching a phone hotspot on and waiting up to two
+      # minutes while the Pi sat there doing nothing - which reads as "it
+      # didn't connect" and gets answered with a manual rescan, after which
+      # NetworkManager connects on its own within seconds. 45 puts the wait
+      # under a minute. Scanning is free precisely when it matters, because
+      # the run exits early while the uplink is connected and only scans when
+      # there is nothing to interrupt.
+      #
+      # Not lower without measuring: every run also walks the remembered open
+      # profiles, so the nmcli cost is paid on each wakeup whether the radio
+      # is idle or not. NetworkManager itself does not rate-limit rescans
+      # (measured: 8 of 8 accepted at 5s spacing), so the floor here is our
+      # own cost, not its throttle.
+      interval_seconds: 45
       boot_delay_seconds: 45
       # Time for the radio to finish reporting results after a rescan.
       scan_settle_seconds: 8
