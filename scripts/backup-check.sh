@@ -126,12 +126,20 @@ for unit in frey-backup frey-backup-offsite; do
     fail "${unit}.timer enabled" "${state:-missing}"
   fi
 
+  # Result alone is a LIE on a unit that has never run: systemd reports
+  # `success` by default, so a backup that has never once executed read as
+  # healthy here. Ask when it last started instead - that is empty only if it
+  # really has not run - and read Result only to judge a run that happened.
+  started="$(ssh_pi "systemctl show -p ExecMainStartTimestamp --value ${unit}.service 2>/dev/null")"
   result="$(ssh_pi "systemctl show -p Result --value ${unit}.service 2>/dev/null")"
-  case "${result}" in
-    success) pass "${unit} last run" "success" ;;
-    "") warn "${unit} last run" "has never run" ;;
-    *) fail "${unit} last run" "${result}" ;;
-  esac
+  if [ -z "${started}" ]; then
+    fail "${unit} has run" "never - the timer is enabled but nothing has executed"
+  else
+    case "${result}" in
+      success) pass "${unit} last run" "success (${started})" ;;
+      *) fail "${unit} last run" "${result}" ;;
+    esac
+  fi
 done
 
 # ------------------------------------------------------------------------------
@@ -147,11 +155,21 @@ else
   fail "repository exists" "nothing at ${REPO_DIR} - has a deploy run?"
 fi
 
-repo_report="$(ssh_pi "sudo /usr/local/bin/frey-backup status 2>/dev/null | head -n 4")"
-if [ -n "${repo_report}" ]; then
-  pass "repository opens" "$(printf '%s' "${repo_report}" | sed -n '2p' | tr -s ' ')"
+# `frey-backup status` prints its header whether or not restic can open
+# anything, so its output is no evidence at all - it reported "repository
+# opens: ok" beside "repository exists: FAIL". Ask restic directly instead.
+# This is the check that catches a repository written under a password the
+# scripts cannot reproduce, which fails with "wrong password or no key found"
+# and is otherwise indistinguishable from an empty one.
+if ssh_pi "sudo /usr/local/bin/frey-backup verify >/dev/null 2>&1"; then
+  pass "repository opens and passes its integrity check"
 else
-  fail "repository opens" "restic could not read it - wrong password, or damaged"
+  opens="$(ssh_pi "sudo sh -c '. /etc/frey/backup.env; export RESTIC_PASSWORD; restic -r ${REPO_DIR} cat config >/dev/null 2>&1 && echo yes'")"
+  if [ "${opens}" = "yes" ]; then
+    fail "repository integrity check" "opens, but restic check failed"
+  else
+    fail "repository opens" "restic cannot read it - wrong password, or not initialised"
+  fi
 fi
 
 # Snapshot age per set, from the metrics the backup itself publishes - which

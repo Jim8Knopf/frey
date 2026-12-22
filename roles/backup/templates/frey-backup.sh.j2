@@ -66,6 +66,14 @@ VERIFY_WEEKDAY="{{ backup_schedule.verify_weekday }}"
 
 export RESTIC_REPOSITORY="${REPO}"
 export RESTIC_CACHE_DIR="${CACHE_DIR}"
+# EXPORTED, not merely sourced. `. backup.env` creates a shell variable, and a
+# shell variable is invisible to a child process - so restic would run with no
+# password at all while every check in this script that reads
+# ${RESTIC_PASSWORD} directly still passed. The two symptoms do not point at
+# each other: `restic init` reports success and the next call fails with
+# "an empty password is not allowed by default", or worse the repository gets
+# created under one password and cannot be opened with the real one.
+export RESTIC_PASSWORD
 # Keep restic off the cores the gateway and the transcoder need. The backup
 # finishing an hour later costs nothing; FreyHub stuttering costs the evening.
 export GOMAXPROCS="${GOMAXPROCS:-2}"
@@ -194,6 +202,15 @@ ensure_repo() {
   mkdir -p "${REPO}"
   chmod 0700 "${REPO}"
   if restic init >/dev/null 2>&1; then
+    # Prove it OPENS before calling it created. A repository written under a
+    # password this script cannot reproduce is worse than no repository: every
+    # later run fails with "wrong password or no key found", and the deploy
+    # that created it reported success. Verifying here is what turns that into
+    # a failure at the moment it is caused.
+    if ! restic cat config >/dev/null 2>&1; then
+      log "FATAL: created ${REPO} but cannot open it - the password restic saw is not the one in ${0##*/}'s environment"
+      return 1
+    fi
     log "initialised repository at ${REPO}"
     repo_created=1
     return 0
