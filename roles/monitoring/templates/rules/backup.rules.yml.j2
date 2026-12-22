@@ -35,15 +35,21 @@ groups:
   - name: frey_backup
     rules:
 
+      # The division is in the EXPRESSION, not the annotation, so $value
+      # arrives already in hours. Prometheus annotations are Go templates with
+      # Prometheus's own function map, which has no `div` - and an undefined
+      # function there fails only when the alert FIRES, long after rendering
+      # and YAML parsing have both passed. Every other rule in this repo does
+      # its arithmetic in the expr for the same reason.
       - alert: FreyBackupMissing
         expr: >-
-          time() - max by (set) (frey_backup_last_snapshot_timestamp_seconds)
-          > {{ a.local_stale_hours * 3600 }}
+          (time() - max by (set) (frey_backup_last_snapshot_timestamp_seconds))
+          / 3600 > {{ a.local_stale_hours }}
         for: 30m
         labels:
           severity: critical
         annotations:
-          summary: 'No backup of {{ go }} $labels.set {{ og }} for {{ go }} printf "%.0f" (div $value 3600) {{ og }}h'
+          summary: 'No backup of {{ go }} $labels.set {{ og }} for {{ go }} printf "%.0f" $value {{ og }}h'
           description: >-
             The local backup set {{ go }} $labels.set {{ og }} has no snapshot
             newer than {{ a.local_stale_hours }} hours, so the nightly run has
@@ -151,13 +157,13 @@ groups:
 
       - alert: FreyBackupOffsiteStale
         expr: >-
-          time() - frey_backup_offsite_last_success_timestamp_seconds
-          > {{ a.offsite_stale_hours * 3600 }}
+          (time() - frey_backup_offsite_last_success_timestamp_seconds)
+          / 86400 > {{ (a.offsite_stale_hours / 24) | round(2) }}
         for: 1h
         labels:
           severity: warning
         annotations:
-          summary: 'Offsite backup {{ go }} printf "%.0f" (div $value 86400) {{ og }} days behind'
+          summary: 'Offsite backup {{ go }} printf "%.0f" $value {{ og }} days behind'
           description: >-
             The repository has not been mirrored to the remote for over
             {{ (a.offsite_stale_hours / 24) | round | int }} days. If the van
