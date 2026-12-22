@@ -1,0 +1,107 @@
+---
+# ==============================================================================
+# BACKUP - paths, pinned tooling, and the invariants
+# ==============================================================================
+# Tunable choices live in inventory/group_vars/all/backup.yml. This file holds
+# what the module needs in order to function and what must not drift:
+# filesystem layout, the pinned rclone build, and the unit names.
+#
+# WHY THIS MODULE IS TWO STAGES
+#
+# Stage 1 writes an encrypted restic repository onto the NVMe. Stage 2 pushes
+# that repository to Internxt with rclone, when an uplink appears.
+#
+# It is tempting to collapse the two and let restic write straight to the
+# cloud. Three facts say otherwise, and all three are specific to this van:
+#
+#   1. The van usually has no uplink. A backup that only runs with internet is
+#      not a backup. Stage 1 never needs one, so a backup always happens.
+#   2. Internxt's rclone backend reports NO hashes and cannot SET modification
+#      times, so rclone compares files by SIZE alone. For arbitrary data that
+#      is unsafe. For a restic repository it is exactly right: every file in
+#      one is immutable and content-addressed, so a given path never changes
+#      content, and a size-only comparison cannot miss an update.
+#   3. restic straight onto Internxt is reported broken. The backend is slow to
+#      expose a file it has just accepted, and restic reads back what it
+#      writes, so even repository initialisation fails with "object not found"
+#      (internxt/cli issue 133). Stage 2 only ever copies, and retries.
+#
+# So the split is not bureaucracy. It puts restic's strict read-after-write
+# requirements on a local filesystem that satisfies them, and gives the flaky,
+# eventually-consistent remote nothing harder to do than copy immutable files.
+# ==============================================================================
+
+backup:
+  bin_dir: /usr/local/bin
+  base_dir: "{{ frey.base_dir }}/backup"
+  # The local restic repository. Stage 1 writes it, stage 2 mirrors it.
+  repo_dir: "{{ frey.base_dir }}/backup/repo"
+  # Consistent database dumps land here, are backed up, then are deleted.
+  # They are PLAINTEXT copies of the user directory and of Authelia's
+  # second-factor secrets, so the directory is root-only and is wiped after
+  # every run. The repository is encrypted; this staging area is not.
+  staging_dir: "{{ frey.base_dir }}/backup/staging"
+  # Which set in backup_sets the staging directory is backed up as part of.
+  # It is not listed in backup_sets itself: the dumps are a consequence of the
+  # dump stage rather than something anyone chooses to include.
+  staging_set: system
+  state_dir: /run/frey-backup
+  # Restic's repository password and the Internxt login. Root-only, and never
+  # passed on a command line, where they would land in the journal and in ps.
+  env_file: /etc/frey/backup.env
+  rclone_config: /etc/frey/rclone.conf
+  exclude_file: /etc/frey/backup-excludes.txt
+  textfile_dir: "{{ frey.metrics_textfile_dir }}"
+
+  units:
+    local: frey-backup
+    offsite: frey-backup-offsite
+
+  # ---------------------------------------------------------------------------
+  # rclone
+  #
+  # Pinned and checksummed, like every other artifact this repository
+  # downloads: an unattended fetch on campground Wi-Fi can hand you a broken
+  # binary with no internet left to fix it.
+  #
+  # NOT the Debian package. Debian 13 ships rclone 1.60 and the `internxt`
+  # backend arrived in 1.73, so on the distribution build the remote type
+  # simply does not exist - and the failure is a generic config error that
+  # never mentions a version.
+  # ---------------------------------------------------------------------------
+  rclone:
+    version: "1.76.0"
+    sha256: "c486d404ecbc4bb3d54052a0efaf9e652cf0d2c645e4523f7a2aefa112fe029c"
+    url: "https://github.com/rclone/rclone/releases/download/v1.76.0/rclone-v1.76.0-linux-arm64.deb"
+    binary: /usr/bin/rclone
+    # The first release that has the `internxt` backend at all.
+    min_version: "1.73"
+
+  # restic comes from Debian: 0.18 is current enough for everything here, and a
+  # distribution package keeps getting security updates without this role
+  # doing anything.
+  packages:
+    - restic
+    # The dump stage needs sqlite3 on the host, because copying a live SQLite
+    # file is not a backup. See THE DUMP STAGE in frey-backup.
+    - sqlite3
+
+# ------------------------------------------------------------------------------
+# SECRETS
+#
+# Read from the vault with no fallback value, deliberately. Everything else
+# this stack needs is generated on first deploy and persisted on the Pi, and
+# that pattern is actively WRONG here: a repository password that exists only
+# on the Pi's drive cannot decrypt the backup that exists because the Pi's
+# drive failed.
+#
+# So these are empty until the vault supplies them, and the role's first
+# assertion refuses to continue - which is a deploy that stops and tells you
+# what to do, rather than a backup nobody can restore.
+# ------------------------------------------------------------------------------
+backup_secrets:
+  restic_password: "{{ vault_restic_password | default('') }}"
+  internxt_email: "{{ vault_internxt_email | default('') }}"
+  internxt_password: "{{ vault_internxt_password | default('') }}"
+  s3_access_key_id: "{{ vault_internxt_s3_access_key_id | default('') }}"
+  s3_secret_access_key: "{{ vault_internxt_s3_secret_access_key | default('') }}"

@@ -82,9 +82,13 @@ Move storage before deploying services: [NVME_MIGRATION](docs/NVME_MIGRATION.md)
   read-only; make lasting changes in the roles.
 - Run `scripts/identity-check.sh` after authentication changes and
   `scripts/monitoring-check.sh` after monitoring changes.
+- Run `scripts/backup-check.sh` after adding a service: it asserts that no new
+  database is excluded from the backup without a dump standing in for it, and
+  restores one out of the newest snapshot to prove the chain works.
 - Run `python3 scripts/check-repository-files.py` and
   `python3 -m unittest discover -s tests` for local repository checks.
 
 See [IDENTITY](docs/IDENTITY.md), [MEDIA](docs/MEDIA.md),
-[MONITORING](docs/MONITORING.md) and [ADDING_MODULES](docs/ADDING_MODULES.md).
+[MONITORING](docs/MONITORING.md), [BACKUP](docs/BACKUP.md) and
+[ADDING_MODULES](docs/ADDING_MODULES.md).
 CI runs syntax, shell, YAML/JSON and focused regression checks without the Pi.

@@ -23,6 +23,7 @@
     - gateway
     - services
     - monitoring
+    - backup
   register: monitoring_rules
   when: monitoring_enable.metrics | bool
   notify: Reload Prometheus

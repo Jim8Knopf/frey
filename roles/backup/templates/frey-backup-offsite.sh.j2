@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# =============================================================================
+# frey-backup-offsite - push the local repository to Internxt when there is a
+# usable uplink
+# Managed by Ansible role: backup. Do not edit on the Pi.
+# =============================================================================
+#
+# This is the half that survives the van. The local repository protects against
+# corruption, a bad deploy and a deleted library; it does not protect against
+# losing the drive, and this Pi's NVMe has dropped off the PCIe bus more than
+# once.
+#
+# WHAT IT ACTUALLY DOES
+#
+# Mirrors the restic repository directory to the remote. Nothing more: no
+# encryption (restic already did it, so Internxt only ever sees ciphertext), no
+# archive format, no second tool to understand during a restore.
+#
+# WHY A PLAIN MIRROR IS SAFE HERE
+#
+# Internxt's rclone backend reports no hashes and cannot set modification
+# times, so rclone has nothing to compare but SIZE. For arbitrary files that is
+# how you silently keep a stale copy. For a restic repository it is exactly
+# right: every file in one is immutable and named after a hash of its own
+# contents, so a path never changes content - it is only ever created or
+# deleted. A size comparison therefore cannot miss a change, because a change
+# at a given path cannot happen.
+#
+# `--size-only` is passed explicitly rather than left to rclone's capability
+# detection, so the comparison stays the same if the backend ever starts
+# claiming modification-time support.
+#
+# ORDER MATTERS
+#
+# A snapshot file that arrives before the pack files it references describes a
+# repository the remote does not yet hold. So the upload goes in dependency
+# order - config and keys, then data, then index, then snapshots - and
+# deletions come last, after everything new is already up. An interrupted run
+# then leaves the remote holding the PREVIOUS complete repository plus some
+# unreferenced new packs, which restic ignores. It never leaves it holding a
+# snapshot it cannot read.
+#
+# RUN IT BY HAND
+#
+#   frey-backup-offsite push      # mirror now, if the uplink allows
+#   frey-backup-offsite status    # gate state, remote quota, what is pending
+#   frey-backup-offsite config    # rewrite /etc/frey/rclone.conf
+#   frey-backup-offsite check     # compare local and remote without changing
+#
+set -uo pipefail
+
+REPO="{{ backup.repo_dir }}"
+STATE_DIR="{{ backup.state_dir }}"
+PERSIST_DIR="{{ backup.base_dir }}/state"
+RCLONE_CONFIG_FILE="{{ backup.rclone_config }}"
+TEXTFILE_DIR="{{ backup.textfile_dir }}"
+UPLINK_IFACE="{{ network_gateway.upstream.interface }}"
+
+REMOTE_TYPE="{{ backup_remote.type }}"
+REMOTE_NAME="{{ backup_remote.name }}"
+REMOTE_PATH="{{ backup_remote.path }}"
+BWLIMIT="{{ backup_remote.bwlimit | default('') }}"
+TRANSFERS="{{ backup_remote.transfers | default(2) }}"
+RETRIES="{{ backup_remote.retries | default(5) }}"
+TIMEOUT="{{ backup_remote.timeout | default('5m') }}"
+SKIP_WHEN_METERED="{{ backup_remote.skip_when_metered | default(true) | string | lower }}"
+MAX_DELETE="{{ backup_remote.max_delete | default(2000) }}"
+
+# shellcheck disable=SC1091
+[ -r "{{ backup.env_file }}" ] && . "{{ backup.env_file }}"
+
+export RCLONE_CONFIG="${RCLONE_CONFIG_FILE}"
+
+DEST="${REMOTE_NAME}:${REMOTE_PATH}"
+
+log() { logger -t frey-backup-offsite -- "$*"; [ -t 1 ] && echo "$*"; }
+
+mkdir -p "${STATE_DIR}" "${PERSIST_DIR}"
+chmod 0700 "${STATE_DIR}" "${PERSIST_DIR}"
+
+LAST_SUCCESS_FILE="${PERSIST_DIR}/offsite-last-success"
+LAST_ATTEMPT_FILE="${PERSIST_DIR}/offsite-last-attempt"
+
+emit() {
+  local target="${TEXTFILE_DIR}/frey-backup-offsite.prom"
+  local tmp="${target}.$$"
+  mkdir -p "${TEXTFILE_DIR}" || return 0
+  cat > "${tmp}" || return 0
+  chmod 0644 "${tmp}"
+  mv -f "${tmp}" "${target}"
+}
+
+# -----------------------------------------------------------------------------
+# THE UPLINK GATE
+#
+# Same assessment the download gate makes, for the same reason: `full` is the
+# only state that is actually usable, and `portal` is the dangerous one - a
+# captive portal accepts the connection and answers every request with a
+# sign-in page, which to rclone looks like a server returning nonsense.
+# -----------------------------------------------------------------------------
+uplink_connectivity() {
+  nmcli -t -f CONNECTIVITY general status 2>/dev/null | head -n1 || echo unknown
+}
+
+# Only an explicit "yes" counts. NetworkManager also says "yes (guessed)" for
+# ordinary Wi-Fi whose connection.metered is unknown, which is nearly every
+# network the van joins - treating that guess as fact would mean never pushing
+# anything at all.
+uplink_is_metered() {
+  local metered
+  metered=$(nmcli -t -f GENERAL.METERED device show "${UPLINK_IFACE}" 2>/dev/null | cut -d: -f2)
+  [ "${metered}" = "yes" ]
+}
+
+# Returns a one-word reason, or "ok".
+gate_reason() {
+  local state
+  state=$(uplink_connectivity)
+  [ "${state}" = "full" ] || { printf '%s' "${state}"; return 1; }
+  if [ "${SKIP_WHEN_METERED}" = "true" ] && uplink_is_metered; then
+    printf 'metered'
+    return 1
+  fi
+  printf 'ok'
+}
+
+# -----------------------------------------------------------------------------
+# THE REMOTE DEFINITION
+#
+# Written here rather than by Ansible, because the password has to be run
+# through `rclone obscure` and only the Pi has rclone. Obscuring is not
+# encryption - rclone can read it back - so the file is root-only; it exists to
+# stop a password being read by accident, nothing more.
+#
+# THE EMPTY-PASSWORD TRAP: `rclone obscure -` with nothing on stdin obscures
+# the HYPHEN, so a missing password produces a syntactically perfect config
+# that authenticates as the literal string "-". That fails later, at transfer
+# time, with an error about credentials and nothing about the real cause. So
+# refuse to write the file at all unless there is a password to write.
+# -----------------------------------------------------------------------------
+write_rclone_config() {
+  local obscured
+  case "${REMOTE_TYPE}" in
+    internxt | webdav)
+      if [ -z "${INTERNXT_EMAIL:-}" ] || [ -z "${INTERNXT_PASSWORD:-}" ]; then
+        log "FATAL: no Internxt credentials. Set vault_internxt_email and vault_internxt_password, then redeploy."
+        return 1
+      fi
+      obscured=$(printf '%s\n' "${INTERNXT_PASSWORD}" | rclone obscure - 2>/dev/null)
+      if [ -z "${obscured}" ]; then
+        log "FATAL: rclone obscure produced nothing"
+        return 1
+      fi
+      ;;
+    s3)
+      if [ -z "${S3_ACCESS_KEY_ID:-}" ] || [ -z "${S3_SECRET_ACCESS_KEY:-}" ]; then
+        log "FATAL: no object-storage credentials. Set vault_internxt_s3_access_key_id and vault_internxt_s3_secret_access_key."
+        return 1
+      fi
+      ;;
+  esac
+
+  local tmp="${RCLONE_CONFIG_FILE}.$$"
+  umask 077
+  {
+    echo "# Managed by Ansible role: backup, written by frey-backup-offsite."
+    echo "# Do not edit: rewritten whenever the credentials change."
+    echo "[${REMOTE_NAME}]"
+    case "${REMOTE_TYPE}" in
+      internxt)
+        echo "type = internxt"
+        echo "email = ${INTERNXT_EMAIL}"
+        echo "pass = ${obscured}"
+        ;;
+      webdav)
+        echo "type = webdav"
+        echo "url = {{ backup_remote.webdav_url | default('http://127.0.0.1:3005') }}"
+        echo "vendor = other"
+        echo "user = ${INTERNXT_EMAIL}"
+        echo "pass = ${obscured}"
+        ;;
+      s3)
+        echo "type = s3"
+        echo "provider = Other"
+        echo "endpoint = {{ backup_remote.s3_endpoint | default('') }}"
+        echo "region = {{ backup_remote.s3_region | default('us-east-1') }}"
+        echo "access_key_id = ${S3_ACCESS_KEY_ID}"
+        echo "secret_access_key = ${S3_SECRET_ACCESS_KEY}"
+        ;;
+      *)
+        log "FATAL: unknown remote type ${REMOTE_TYPE}"
+        return 1
+        ;;
+    esac
+  } > "${tmp}" || return 1
+  chmod 0600 "${tmp}"
+  mv -f "${tmp}" "${RCLONE_CONFIG_FILE}"
+  return 0
+}
+
+ensure_rclone_config() {
+  [ -s "${RCLONE_CONFIG_FILE}" ] || write_rclone_config
+}
+
+rclone_common=()
+build_rclone_args() {
+  rclone_common=(
+    --config "${RCLONE_CONFIG_FILE}"
+    --transfers "${TRANSFERS}"
+    --checkers 4
+    --retries "${RETRIES}"
+    --low-level-retries 10
+    --timeout "${TIMEOUT}"
+    # See WHY A PLAIN MIRROR IS SAFE HERE. Not an optimisation: the backend
+    # offers nothing else to compare.
+    --size-only
+    --stats 0
+    --log-level ERROR
+  )
+  [ -n "${BWLIMIT}" ] && rclone_common+=(--bwlimit "${BWLIMIT}")
+}
+
+# -----------------------------------------------------------------------------
+# PRECONDITIONS
+#
+# The mirror deletes remote files that are absent locally, which is what keeps
+# the remote from growing forever as prune reclaims space. It is also how a
+# local accident becomes a remote one: point this at an empty or half-deleted
+# repository and it will faithfully empty the offsite copy too.
+#
+# So: refuse unless the local repository is openable and has snapshots, and cap
+# how many files one run may delete. A prune removes tens to hundreds of packs;
+# thousands means something else happened.
+# -----------------------------------------------------------------------------
+repo_is_sane() {
+  if [ ! -s "${REPO}/config" ]; then
+    log "refusing to mirror: no repository at ${REPO}"
+    return 1
+  fi
+  if ! find "${REPO}/snapshots" -mindepth 1 -maxdepth 1 -type f -print -quit 2>/dev/null | grep -q .; then
+    log "refusing to mirror: repository has no snapshots yet"
+    return 1
+  fi
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# THE PUSH
+# -----------------------------------------------------------------------------
+push() {
+  local reason
+  reason=$(gate_reason) || {
+    log "skipped: uplink ${reason}"
+    write_metrics 0 "${reason}"
+    return 0
+  }
+
+  repo_is_sane || { write_metrics 0 precondition; return 1; }
+  ensure_rclone_config || { write_metrics 0 credentials; return 1; }
+  build_rclone_args
+
+  date +%s > "${LAST_ATTEMPT_FILE}"
+  local failed=0
+
+  # Phase 1 - the repository without its snapshots: config, keys, data, index.
+  # `copy`, not `sync`, because this phase must never delete.
+  rclone copy "${rclone_common[@]}" \
+      --exclude "/snapshots/**" --exclude "/locks/**" \
+      "${REPO}" "${DEST}" >/dev/null 2>&1 || failed=1
+
+  # Phase 2 - the snapshots, now that their packs and indexes are up. Skipped
+  # entirely if phase 1 did not finish: a snapshot whose packs are still
+  # missing is the one state this ordering exists to avoid, and an uplink that
+  # just failed mid-transfer is exactly when it would happen.
+  if [ "${failed}" -eq 0 ]; then
+    rclone copy "${rclone_common[@]}" \
+        "${REPO}/snapshots" "${DEST}/snapshots" >/dev/null 2>&1 || failed=1
+  fi
+
+  # Phase 3 - mirror deletions, last, and only on a clean run. --delete-after
+  # is the important half: with --delete-during an interrupted run can remove
+  # a pack before the index that replaces it has arrived.
+  if [ "${failed}" -eq 0 ]; then
+    rclone sync "${rclone_common[@]}" \
+        --delete-after --max-delete "${MAX_DELETE}" \
+        --exclude "/locks/**" \
+        "${REPO}" "${DEST}" >/dev/null 2>&1 || failed=1
+  fi
+
+  if [ "${failed}" -eq 0 ]; then
+    date +%s > "${LAST_SUCCESS_FILE}"
+    log "mirrored ${REPO} to ${DEST}"
+    write_metrics 1 ok
+    return 0
+  fi
+  log "mirror to ${DEST} FAILED"
+  write_metrics 0 error
+  return 1
+}
+
+# What differs, without changing anything. Slow, because it lists the whole
+# remote; meant for a human, not for the timer.
+check_remote() {
+  ensure_rclone_config || return 1
+  build_rclone_args
+  rclone check "${rclone_common[@]}" --one-way "${REPO}" "${DEST}" 2>&1 | tail -n 20
+}
+
+# -----------------------------------------------------------------------------
+# METRICS
+# -----------------------------------------------------------------------------
+write_metrics() {
+  local success="$1" reason="$2"
+  local now last_success last_attempt local_bytes
+  now=$(date +%s)
+  last_success=$(cat "${LAST_SUCCESS_FILE}" 2>/dev/null)
+  last_attempt=$(cat "${LAST_ATTEMPT_FILE}" 2>/dev/null)
+  local_bytes=$(du -sb "${REPO}" 2>/dev/null | cut -f1)
+
+  {
+    echo "# HELP frey_backup_offsite_metrics_timestamp_seconds When this file was written."
+    echo "# TYPE frey_backup_offsite_metrics_timestamp_seconds gauge"
+    echo "frey_backup_offsite_metrics_timestamp_seconds ${now}"
+
+    echo "# HELP frey_backup_offsite_last_run_success The last push attempt succeeded."
+    echo "# TYPE frey_backup_offsite_last_run_success gauge"
+    echo "frey_backup_offsite_last_run_success ${success}"
+
+    # One series per possible reason, so a dashboard can show WHY it is not
+    # pushing without parsing a label out of a string.
+    echo "# HELP frey_backup_offsite_gate The uplink gate's verdict on the last run."
+    echo "# TYPE frey_backup_offsite_gate gauge"
+    local known
+    for known in ok none portal limited unknown metered precondition credentials error; do
+      if [ "${known}" = "${reason}" ]; then
+        echo "frey_backup_offsite_gate{reason=\"${known}\"} 1"
+      else
+        echo "frey_backup_offsite_gate{reason=\"${known}\"} 0"
+      fi
+    done
+
+    if [ -n "${last_success:-}" ]; then
+      echo "# HELP frey_backup_offsite_last_success_timestamp_seconds When the mirror last completed."
+      echo "# TYPE frey_backup_offsite_last_success_timestamp_seconds gauge"
+      echo "frey_backup_offsite_last_success_timestamp_seconds ${last_success}"
+    fi
+    if [ -n "${last_attempt:-}" ]; then
+      echo "# HELP frey_backup_offsite_last_attempt_timestamp_seconds When the mirror was last attempted."
+      echo "# TYPE frey_backup_offsite_last_attempt_timestamp_seconds gauge"
+      echo "frey_backup_offsite_last_attempt_timestamp_seconds ${last_attempt}"
+    fi
+    if [ -n "${local_bytes:-}" ]; then
+      echo "# HELP frey_backup_offsite_local_bytes Size of the repository being mirrored."
+      echo "# TYPE frey_backup_offsite_local_bytes gauge"
+      echo "frey_backup_offsite_local_bytes ${local_bytes}"
+    fi
+
+    # Remote quota, but only right after a successful push - it costs a round
+    # trip, and asking for it with no uplink is how you turn a skipped run
+    # into a two-minute timeout every half hour.
+    #
+    # This is the series that answers "will the photos fit", which is the
+    # thing most likely to go wrong with a fixed-size plan.
+    if [ "${success}" = "1" ]; then
+      rclone about "${rclone_common[@]}" --json "${REMOTE_NAME}:" 2>/dev/null | python3 -c '
+import json
+import sys
+
+try:
+    about = json.load(sys.stdin)
+except (ValueError, OSError):
+    sys.exit(0)
+if not isinstance(about, dict):
+    sys.exit(0)
+for key, metric, help_text in (
+    ("used", "frey_backup_offsite_quota_used_bytes", "Storage used in the remote account."),
+    ("total", "frey_backup_offsite_quota_total_bytes", "Storage the remote plan provides."),
+    ("free", "frey_backup_offsite_quota_free_bytes", "Storage left in the remote account."),
+):
+    value = about.get(key)
+    if isinstance(value, (int, float)):
+        print("# HELP %s %s" % (metric, help_text))
+        print("# TYPE %s gauge" % metric)
+        print("%s %d" % (metric, int(value)))
+'
+    fi
+  } | emit
+}
+
+show_status() {
+  local reason
+  reason=$(gate_reason) || true
+  echo "remote:        ${DEST} (type ${REMOTE_TYPE})"
+  echo "connectivity:  $(uplink_connectivity)"
+  echo "metered:       $(uplink_is_metered && echo yes || echo no)"
+  echo "gate:          ${reason}"
+  echo "local repo:    $(du -sh "${REPO}" 2>/dev/null | cut -f1)"
+  if [ -r "${LAST_SUCCESS_FILE}" ]; then
+    echo "last success:  $(date -d "@$(cat "${LAST_SUCCESS_FILE}")" 2>/dev/null)"
+  else
+    echo "last success:  never"
+  fi
+  if [ "${reason}" = "ok" ] && ensure_rclone_config; then
+    build_rclone_args
+    echo
+    echo "remote quota:"
+    rclone about "${rclone_common[@]}" "${REMOTE_NAME}:" 2>&1 | head -n 6
+  fi
+}
+
+case "${1:-push}" in
+  push)
+    # The same lock the local backup takes. Mirroring a repository while
+    # restic is pruning it would copy pack files that are being rewritten
+    # underneath, and -n means this run simply steps aside rather than
+    # queueing up behind a backup that takes an hour.
+    exec 9>"${STATE_DIR}/lock"
+    if ! flock -xn 9; then
+      log "a local backup is running; skipping this push"
+      exit 0
+    fi
+    push
+    ;;
+  status) show_status ;;
+  config) write_rclone_config ;;
+  check) check_remote ;;
+  *)
+    echo "usage: $(basename "$0") {push|status|config|check}" >&2
+    exit 64
+    ;;
+esac

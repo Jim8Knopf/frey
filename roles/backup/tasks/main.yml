@@ -1,0 +1,263 @@
+---
+# ==============================================================================
+# BACKUP - encrypted local repository, mirrored offsite when there is an uplink
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# PRECONDITIONS
+#
+# The repository password is checked here and not defaulted, because every
+# other generated secret in this stack can be thrown away and remade, and this
+# one cannot: it is the only key to the offsite copy. A generated key would
+# live solely on the drive the backup exists to survive.
+# ------------------------------------------------------------------------------
+- name: Assert the repository password is set
+  ansible.builtin.assert:
+    that:
+      - backup_secrets.restic_password | length >= 16
+    fail_msg: >-
+      No usable restic repository password. This is the only key to the offsite
+      backup and cannot be regenerated, so it must come from the vault:
+      `ansible-vault edit inventory/group_vars/all/secrets.yml` and add
+      vault_restic_password (generate one with `openssl rand -base64 32`).
+      See docs/BACKUP.md.
+    quiet: true
+  when: backup_enable.local | bool
+  tags: [backup]
+
+- name: Assert the offsite credentials are set
+  ansible.builtin.assert:
+    that:
+      - (backup_remote.type not in ['internxt', 'webdav'])
+        or (backup_secrets.internxt_email | length > 0
+            and backup_secrets.internxt_password | length > 0)
+      - (backup_remote.type != 's3')
+        or (backup_secrets.s3_access_key_id | length > 0
+            and backup_secrets.s3_secret_access_key | length > 0)
+    fail_msg: >-
+      backup_enable.offsite is on but the credentials for remote type
+      '{{ backup_remote.type }}' are missing. Add vault_internxt_email and
+      vault_internxt_password (or the s3 pair) with
+      `ansible-vault edit inventory/group_vars/all/secrets.yml`, or set
+      backup_enable.offsite to false to keep local backups only.
+    quiet: true
+  when: backup_enable.offsite | bool
+  tags: [backup]
+
+- name: Assert the remote type is one this role can configure
+  ansible.builtin.assert:
+    that:
+      - backup_remote.type in ['internxt', 'webdav', 's3']
+    fail_msg: "backup_remote.type must be internxt, webdav or s3."
+    quiet: true
+  tags: [backup]
+
+# The pin is validated rather than trusted, the same way local_ai validates its
+# model registry: a truncated or hand-edited checksum would otherwise be
+# discovered by get_url at download time, on a link that may not be there.
+- name: Assert the rclone pin is a complete checksum
+  ansible.builtin.assert:
+    that:
+      - backup.rclone.sha256 is match('^[a-f0-9]{64}$')
+      - backup.rclone.version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+    fail_msg: "backup.rclone needs a full sha256 and an exact version."
+    quiet: true
+  tags: [backup]
+
+# ------------------------------------------------------------------------------
+# TOOLING
+# ------------------------------------------------------------------------------
+- name: Install restic and sqlite3
+  ansible.builtin.apt:
+    name: "{{ backup.packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  tags: [backup]
+
+- name: Read the installed rclone version
+  ansible.builtin.command: "{{ backup.rclone.binary }} version"
+  register: backup_rclone_version_raw
+  changed_when: false
+  failed_when: false
+  tags: [backup]
+
+- name: Record the installed rclone version
+  ansible.builtin.set_fact:
+    backup_rclone_version: >-
+      {{ (backup_rclone_version_raw.stdout | default('')
+          | regex_search('rclone v([0-9]+\.[0-9]+\.[0-9]+)', '\1')
+          | first) | default('0.0.0', true) }}
+  tags: [backup]
+
+# Deliberately not the Debian package. Debian 13 ships rclone 1.60 and the
+# `internxt` backend arrived in 1.73 - on 1.60 the remote type does not exist
+# and rclone reports an unknown-type config error that never mentions a
+# version, which is a slow thing to work out at two in the morning.
+- name: Install the pinned rclone build
+  when: backup_rclone_version is version(backup.rclone.version, '<')
+  tags: [backup]
+  block:
+    - name: Download the pinned rclone package
+      ansible.builtin.get_url:
+        url: "{{ backup.rclone.url }}"
+        dest: "/tmp/rclone-{{ backup.rclone.version }}-arm64.deb"
+        checksum: "sha256:{{ backup.rclone.sha256 }}"
+        mode: "0644"
+      register: backup_rclone_download
+      # The van may have no uplink. That must not fail the deploy, because
+      # every other part of this module still works without rclone - the local
+      # backup is the half that matters and needs nothing from the internet.
+      failed_when: false
+
+    - name: Install the pinned rclone package
+      ansible.builtin.apt:
+        deb: "{{ backup_rclone_download.dest }}"
+        state: present
+      when: backup_rclone_download is succeeded and not backup_rclone_download.failed
+
+    - name: Remove the downloaded package
+      ansible.builtin.file:
+        path: "/tmp/rclone-{{ backup.rclone.version }}-arm64.deb"
+        state: absent
+
+    - name: Re-read the rclone version after installing
+      ansible.builtin.command: "{{ backup.rclone.binary }} version"
+      register: backup_rclone_version_raw
+      changed_when: false
+      failed_when: false
+
+    - name: Record the rclone version after installing
+      ansible.builtin.set_fact:
+        backup_rclone_version: >-
+          {{ (backup_rclone_version_raw.stdout | default('')
+              | regex_search('rclone v([0-9]+\.[0-9]+\.[0-9]+)', '\1')
+              | first) | default('0.0.0', true) }}
+
+# Reported rather than asserted: an offsite push that cannot run yet is a
+# degraded backup, not a broken deploy, and failing here would block the local
+# half that does work.
+- name: Report that rclone is too old for the Internxt backend
+  ansible.builtin.debug:
+    msg: >-
+      rclone {{ backup_rclone_version }} cannot talk to Internxt - the
+      `internxt` backend needs {{ backup.rclone.min_version }} or newer. The
+      local backup is unaffected; the offsite push will skip until a deploy
+      with an uplink installs the pinned build.
+  when:
+    - backup_enable.offsite | bool
+    - backup_remote.type == 'internxt'
+    - backup_rclone_version is version(backup.rclone.min_version, '<')
+  tags: [backup]
+
+# ------------------------------------------------------------------------------
+# LAYOUT
+# ------------------------------------------------------------------------------
+- name: Create the backup directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ backup.base_dir }}", mode: "0700"}
+    - {path: "{{ backup.repo_dir }}", mode: "0700"}
+    # Plaintext database dumps pass through here. Root-only, and emptied after
+    # every successful run.
+    - {path: "{{ backup.staging_dir }}", mode: "0700"}
+    - {path: "{{ backup.base_dir }}/cache", mode: "0700"}
+    - {path: "{{ backup.base_dir }}/state", mode: "0700"}
+    - {path: /etc/frey, mode: "0755"}
+  tags: [backup]
+
+- name: Deploy the credentials file
+  ansible.builtin.template:
+    src: backup.env.j2
+    dest: "{{ backup.env_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  tags: [backup]
+
+- name: Deploy the exclude list
+  ansible.builtin.template:
+    src: backup-excludes.txt.j2
+    dest: "{{ backup.exclude_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  tags: [backup]
+
+- name: Deploy the backup scripts
+  ansible.builtin.template:
+    src: "{{ item }}.sh.j2"
+    dest: "{{ backup.bin_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - frey-backup
+    - frey-backup-offsite
+  tags: [backup]
+
+# ------------------------------------------------------------------------------
+# TIMERS
+# ------------------------------------------------------------------------------
+- name: Deploy the backup units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - "{{ backup.units.local }}.service"
+    - "{{ backup.units.local }}.timer"
+    - "{{ backup.units.offsite }}.service"
+    - "{{ backup.units.offsite }}.timer"
+  notify: Reload systemd
+  tags: [backup]
+
+- name: Apply unit changes before touching the timers
+  ansible.builtin.meta: flush_handlers
+  tags: [backup]
+
+- name: Enable the local backup timer
+  ansible.builtin.systemd_service:
+    name: "{{ backup.units.local }}.timer"
+    enabled: "{{ backup_enable.local | bool }}"
+    state: "{{ 'started' if backup_enable.local | bool else 'stopped' }}"
+  tags: [backup]
+
+- name: Enable the offsite backup timer
+  ansible.builtin.systemd_service:
+    name: "{{ backup.units.offsite }}.timer"
+    enabled: "{{ backup_enable.offsite | bool }}"
+    state: "{{ 'started' if backup_enable.offsite | bool else 'stopped' }}"
+  tags: [backup]
+
+# ------------------------------------------------------------------------------
+# FIRST RUN
+#
+# Creating the repository here rather than waiting for 03:30 means a deploy
+# that is going to fail on a wrong password fails now, while someone is
+# watching, instead of silently at night.
+#
+# The first backup itself is NOT run here: it reads about 110 GB and would hold
+# the deploy for hours. The timer picks it up.
+# ------------------------------------------------------------------------------
+- name: Initialise the repository
+  ansible.builtin.command: "{{ backup.bin_dir }}/frey-backup init"
+  register: backup_init
+  changed_when: "backup_init.stdout is search('state: created')"
+  failed_when: backup_init.rc != 0
+  when: backup_enable.local | bool
+  tags: [backup]
+
+- name: Report the repository state
+  ansible.builtin.debug:
+    msg: "{{ backup_init.stdout_lines | default(['repository not initialised']) }}"
+  when: backup_enable.local | bool
+  tags: [backup]
