@@ -70,6 +70,37 @@ function patchIndexerSearch(source, verifyDigest = true) {
   return source.replace(before, after);
 }
 
+// A release whose volume number is not the volume that was requested must be
+// refused. Upstream builds `a`, the set of volume numbers named in the release
+// title, and `b`, the volume the request asks for, and then guards only two
+// cases: a release naming SEVERAL volumes (a box set) and one naming NONE when
+// the request has no volume either. A release naming exactly one volume is
+// accepted without that number ever being compared to `b`.
+//
+// So "The Order of Architects Book 10" satisfied requests for Books 2, 5 and
+// 11. Measured on the Pi 2026-12-12: three of those folders held Book 10's
+// audio, each a separate 641 MB copy rather than a hardlink, and all three
+// books were marked available - so they read as owned, were never fetched
+// again, and played the wrong book. Two editions of "The Hunter's Code" took
+// Books 5 and 7 the same way.
+//
+// Deliberately narrow: it rejects only a POSITIVE conflict, where the release
+// names one volume and the request names a different one. `b` is also null
+// when the release's words are all accounted for in the requested title, which
+// is a legitimate match for a standalone book, so that case is left alone
+// rather than guessed at.
+const oldVolume = 'if(a.size>1||0===a.size&&null===b)return!1;';
+const newVolume = oldVolume + 'if(1===a.size&&null!==b&&!a.has(b))return!1;';
+
+function patchVolumeGuard(source, verifyDigest = true) {
+  const digest = crypto.createHash('sha256').update(source).digest('hex');
+  if (verifyDigest && digest !== '125b71ec0abc58da30cf9497a5039335d7900c67fba20e946267189dfe0507e0') {
+    throw new Error('Unexpected ReadMeABook volume-guard bundle; review the patch before upgrading');
+  }
+  if (source.split(oldVolume).length !== 2) throw new Error('Expected volume guard code was not unique');
+  return source.replace(oldVolume, newVolume);
+}
+
 if (require.main === module) {
   const path = process.argv[2] || '/app/.next/server/chunks/src_lib_integrations_audible_service_ts_1mow0o0u4euxe._.js';
   fs.writeFileSync(path, patch(fs.readFileSync(path, 'utf8')));
@@ -78,8 +109,14 @@ if (require.main === module) {
     fs.writeFileSync(matcherPath, patchMatcher(fs.readFileSync(matcherPath, 'utf8')));
     const worksPath = '/app/.next/server/chunks/src_lib_services_works_service_ts_1of_a6o17-ecz._.js';
     fs.writeFileSync(worksPath, patchWorks(fs.readFileSync(worksPath, 'utf8')));
+    // Both replacements land in the same chunk. patchIndexerSearch verifies the
+    // original digest; patchVolumeGuard then runs on its output, where that
+    // digest no longer holds, so it is told not to check it again. The
+    // fail-closed guarantee is unchanged: the file is still rejected unless it
+    // hashed as the reviewed upstream bundle a moment earlier.
     const indexerPath = '/app/.next/server/chunks/_0rdhav026snq-._.js';
-    fs.writeFileSync(indexerPath, patchIndexerSearch(fs.readFileSync(indexerPath, 'utf8')));
+    fs.writeFileSync(indexerPath, patchVolumeGuard(
+      patchIndexerSearch(fs.readFileSync(indexerPath, 'utf8')), false));
   }
 }
-module.exports = { patch, patchMatcher, patchWorks, patchIndexerSearch };
+module.exports = { patch, patchMatcher, patchWorks, patchIndexerSearch, patchVolumeGuard };

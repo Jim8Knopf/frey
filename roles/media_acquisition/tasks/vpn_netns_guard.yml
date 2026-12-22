@@ -1,0 +1,75 @@
+---
+# Repair for the fault that cost two days on 2026-12-02: restarting Gluetun
+# gives it a new network namespace, every `network_mode: service:gluetun`
+# client stays in the old one with no route out, and nothing anywhere reports
+# it -- the containers stay `Up (healthy)`, Traefik answers 502 rather than
+# 404, and the download gate reads that as a failed qBittorrent login and
+# refuses to resume.
+#
+# frey-riseup-renew repairs this too, but only hourly and only on its own
+# code path. This watches the invariant instead, so a manual
+# `docker restart gluetun`, an OOM kill or a run killed mid-rebuild is
+# repaired just the same.
+- name: Install the VPN namespace guard
+  ansible.builtin.template:
+    src: frey-vpn-netns-guard.sh.j2
+    dest: /usr/local/bin/frey-vpn-netns-guard
+    owner: root
+    group: root
+    mode: "0755"
+    validate: "bash -n %s"
+  when: media_vpn.enabled | bool and media_acquisition.netns_guard.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Install the VPN namespace guard units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - frey-vpn-netns-guard.service
+    - frey-vpn-netns-guard.timer
+  register: netns_guard_units
+  when: media_vpn.enabled | bool and media_acquisition.netns_guard.enabled | bool
+  tags: [media, media_acquisition]
+
+- name: Reload systemd for the VPN namespace guard
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - media_vpn.enabled | bool
+    - media_acquisition.netns_guard.enabled | bool
+    - netns_guard_units is changed
+  tags: [media, media_acquisition]
+
+- name: Enable the VPN namespace guard timer
+  ansible.builtin.systemd_service:
+    name: frey-vpn-netns-guard.timer
+    enabled: true
+    state: started
+  when:
+    - media_vpn.enabled | bool
+    - media_acquisition.netns_guard.enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_acquisition]
+
+# Repair now rather than waiting for the first timer firing: a deploy that
+# recreates only Gluetun strands the clients itself, and leaving them that way
+# until the next tick would mean a deploy whose last act was to stop downloads.
+- name: Rejoin any stranded download clients
+  ansible.builtin.command: /usr/local/bin/frey-vpn-netns-guard heal
+  register: netns_guard_heal
+  changed_when: "'recreating' in netns_guard_heal.stdout"
+  failed_when: false
+  when:
+    - media_vpn.enabled | bool
+    - media_acquisition.netns_guard.enabled | bool
+    - not ansible_check_mode
+  tags: [media, media_acquisition]
+
+- name: Remove the VPN namespace guard when it is disabled
+  ansible.builtin.include_tasks: vpn_netns_guard_absent.yml
+  when: not (media_vpn.enabled | bool and media_acquisition.netns_guard.enabled | bool)
+  tags: [media, media_acquisition]

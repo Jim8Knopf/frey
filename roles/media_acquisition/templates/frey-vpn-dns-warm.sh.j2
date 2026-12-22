@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# =============================================================================
+# frey-vpn-dns-warm - keep the indexer hostnames in Gluetun's DNS cache
+# Managed by Ansible role: media_acquisition. Do not edit on the Pi.
+# =============================================================================
+#
+# WHY
+#
+# Searches were coming back empty while every indexer site answered fine from
+# the host. The cause was DNS inside the VPN namespace: measured 2026-12-07,
+# 7 of 20 UNCACHED lookups failed, with Gluetun's journal full of "renewing
+# dead connection: running TLS handshake with 1.1.1.1:853 ... connection reset
+# by peer". An *arr search resolves five to seven indexer hostnames, and ONE
+# failed lookup reads to it as a failed indexer - no results, plus an
+# escalating 24h ban.
+#
+# Two config changes took that to 10% (three upstream resolvers instead of
+# Gluetun's default of one, and a healthcheck that stops rebuilding the tunnel
+# - and flushing its cache - over a transient blip). This closes the rest.
+#
+# CACHED LOOKUPS DO NOT TOUCH THE FRAGILE UPSTREAM. That was visible
+# throughout the diagnosis: `archive.org` resolved instantly from cache while
+# every fresh name timed out. So this resolves the handful of names the stack
+# actually needs, on a timer, while the tunnel is healthy - and a search then
+# hits the cache instead of a TLS handshake over a 900ms exit.
+#
+# IT CHANGES NOTHING ABOUT SECURITY
+#
+# Every lookup here goes to Gluetun's own resolver on 127.0.0.1, inside the
+# VPN namespace, which forwards over DNS-over-TLS exactly as before. Nothing
+# is sent in plaintext, nothing leaves the tunnel, no resolver outside it is
+# consulted, and the killswitch is untouched. This only asks for names
+# slightly earlier than the *arrs would have.
+#
+# A failed warm is a no-op worth nothing and costs nothing: it is retried on
+# the next tick.
+# =============================================================================
+set -uo pipefail
+
+VPN_CONTAINER="{{ media_acquisition.vpn.container_name }}"
+PROWLARR_PORT={{ media_acquisition.services.prowlarr.port }}
+PROWLARR_API="{{ media_acquisition.services.prowlarr.api_version }}"
+METRIC_DIR="{{ frey.base_dir }}/metrics/textfile"
+METRIC_FILE="${METRIC_DIR}/media_vpn_dns_warm.prom"
+
+# The hostnames an *arr search actually resolves are NOT only the indexer site
+# URLs: the Cardigann definitions call separate API hosts. Measured on this
+# system, Prowlarr failed on apibay.org and movies-api.accel.li while all
+# seven configured baseUrl hosts resolved from cache. So the site list is
+# discovered from Prowlarr and these are unioned in.
+EXTRA_HOSTS=(
+{% for host in media_acquisition.vpn.dns_warm_extra_hosts %}
+  "{{ host }}"
+{% endfor %}
+)
+
+log() { logger -t frey-vpn-dns-warm -- "$*"; [ -t 1 ] && echo "$*"; }
+
+tunnel_is_healthy() {
+  [ "$(docker inspect -f '{% raw %}{{.State.Health.Status}}{% endraw %}' "${VPN_CONTAINER}" 2>/dev/null)" = healthy ]
+}
+
+# Indexer site hostnames, straight from Prowlarr. Read via `docker exec` into
+# python rather than piped through a shell, and failures are non-fatal: the
+# extras below still get warmed if Prowlarr is down.
+discovered_hosts() {
+  docker exec prowlarr sh -c '
+    key=$(sed -n "s#.*<ApiKey>\(.*\)</ApiKey>.*#\1#p" /config/config.xml)
+    [ -n "${key}" ] || exit 1
+    curl -fsS --max-time 20 -H "X-Api-Key: ${key}" \
+      "http://127.0.0.1:'"${PROWLARR_PORT}"'/api/'"${PROWLARR_API}"'/indexer"
+  ' 2>/dev/null | python3 -c '
+import json, re, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+if not isinstance(data, list):
+    sys.exit(0)
+for entry in data:
+    if not isinstance(entry, dict) or not entry.get("enable"):
+        continue
+    urls = entry.get("indexerUrls") or []
+    url = (urls[0] if urls else entry.get("baseUrl")) or ""
+    found = re.match(r"https?://([^/:]+)", url)
+    if found:
+        print(found.group(1))
+' 2>/dev/null || true
+}
+
+warm_one() {
+  # NXDOMAIN is a successful resolve for our purposes: the resolver answered,
+  # so the upstream connection is alive and the negative answer is cached too.
+  # The verdict comes from the output because nslookup exits non-zero for
+  # NXDOMAIN as well as for a timeout.
+  local host="$1" output
+  output=$(docker exec "${VPN_CONTAINER}" nslookup "${host}" 127.0.0.1 2>&1)
+  case "${output}" in
+    '') return 1 ;;
+    *'no servers could be reached'*) return 1 ;;
+    *'connection timed out'*) return 1 ;;
+  esac
+  return 0
+}
+
+emit_metrics() {
+  local warmed="$1" total="$2"
+  [ -d "${METRIC_DIR}" ] || return 0
+  {
+    echo "# HELP frey_vpn_dns_warm_hosts Indexer hostnames held in the tunnel's DNS cache."
+    echo "# TYPE frey_vpn_dns_warm_hosts gauge"
+    echo "frey_vpn_dns_warm_hosts ${warmed}"
+    echo "# HELP frey_vpn_dns_warm_hosts_total Hostnames this run tried to warm."
+    echo "# TYPE frey_vpn_dns_warm_hosts_total gauge"
+    echo "frey_vpn_dns_warm_hosts_total ${total}"
+    echo "# HELP frey_vpn_dns_warm_last_run_seconds Unix time of the last warm run."
+    echo "# TYPE frey_vpn_dns_warm_last_run_seconds gauge"
+    echo "frey_vpn_dns_warm_last_run_seconds $(date +%s)"
+  } > "${METRIC_FILE}.tmp" && mv "${METRIC_FILE}.tmp" "${METRIC_FILE}"
+}
+
+main() {
+  if ! tunnel_is_healthy; then
+    # Nothing to warm a cache for, and the lookups would just fail.
+    emit_metrics 0 0
+    return 0
+  fi
+
+  # NOTE: counted with a plain counter rather than the bash array-length
+  # form. That form has to be wrapped in a Jinja raw block, and a raw block at
+  # the END of a line is eaten by Ansible's trim_blocks -- which silently
+  # folded the next line into this assignment and broke the deployed script
+  # with "total: unbound variable" while `bash -n` on a locally rendered copy
+  # passed. Same mechanism as the Jinja-comment trap in this repo's history.
+  local hosts=() seen=" " host warmed=0 total=0
+  while read -r host; do
+    [ -n "${host}" ] || continue
+    # Only names that actually need the tunnel's resolver. A bare container
+    # name has no dot and is answered by Docker's embedded DNS -- Jackett's
+    # indexer is configured as http://gluetun:9117, which is not an upstream
+    # lookup and nothing is gained by warming it.
+    case "${host}" in *.*) ;; *) continue ;; esac
+    case "${seen}" in *" ${host} "*) continue ;; esac
+    seen="${seen}${host} "
+    hosts+=("${host}")
+    total=$((total + 1))
+  done < <(discovered_hosts)
+  for host in "${EXTRA_HOSTS[@]}"; do
+    [ -n "${host}" ] || continue
+    case "${seen}" in *" ${host} "*) continue ;; esac
+    seen="${seen}${host} "
+    hosts+=("${host}")
+    total=$((total + 1))
+  done
+
+  [ "${total}" -gt 0 ] || { emit_metrics 0 0; return 0; }
+
+  for host in "${hosts[@]}"; do
+    # One retry: the first failure is usually the upstream TLS connection
+    # being re-established, and the second attempt rides the new one.
+    if warm_one "${host}" || warm_one "${host}"; then
+      warmed=$((warmed + 1))
+    fi
+  done
+
+  emit_metrics "${warmed}" "${total}"
+  [ "${warmed}" -eq "${total}" ] || log "warmed ${warmed} of ${total} indexer hostnames"
+  return 0
+}
+
+case "${1:-warm}" in
+  warm) main ;;
+  status)
+    tunnel_is_healthy && echo "tunnel: healthy" || echo "tunnel: unhealthy"
+    discovered_hosts | sed 's/^/  discovered: /'
+    for h in "${EXTRA_HOSTS[@]}"; do echo "  extra:      ${h}"; done
+    ;;
+  *) echo "usage: $(basename "$0") {warm|status}" >&2; exit 2 ;;
+esac

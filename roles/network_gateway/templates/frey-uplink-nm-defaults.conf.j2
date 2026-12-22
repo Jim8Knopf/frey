@@ -1,0 +1,55 @@
+#  NetworkManager connection defaults for the Frey uplink radio.
+#  Managed by Ansible role: network_gateway
+#
+#  Why this exists
+#  ---------------
+#  The role's own uplink profiles set these properties explicitly, so for a
+#  long time a network joined any OTHER way silently did not get them - and
+#  joining a network any other way is the normal case in a van. Parked
+#  somewhere new, the thing you reach for is the ordinary tool:
+#
+#      sudo nmcli device wifi connect "<SSID>" password "<pw>" ifname {{ network_gateway.upstream.interface }}
+#
+#  which creates a profile with autoconnect already on and so is a complete
+#  join-and-remember by itself. What it does not do is know anything about
+#  this adapter. Setting the properties here, as connection DEFAULTS matched
+#  on the interface, means every profile on the uplink radio inherits them
+#  however it was created - nmcli, a GUI, or by hand - instead of the
+#  knowledge living in a custom wrapper command nobody remembers to use.
+#
+#  A profile that sets one of these explicitly still wins; a default only
+#  fills in a property the profile left unset.
+#
+#  How to verify
+#  -------------
+#  NOT with `nmcli connection show`. NetworkManager applies connection
+#  defaults at ACTIVATION and does not write them into the profile, so that
+#  command keeps printing the profile's own stored value ("default", "-1")
+#  no matter what is configured here. Check the live association instead:
+#
+#      iw dev {{ network_gateway.upstream.interface }} get power_save
+#      ip route | grep {{ network_gateway.upstream.interface }}
+#
+#  Not settable this way
+#  ---------------------
+#  `ipv6.method`. NetworkManager only accepts defaults for properties whose
+#  unset state means "consult the configuration", and ipv6.method has a real
+#  default of `auto`. The role's own profiles set `ignore`; a hand-made
+#  profile keeps `auto`. That is a consistency difference rather than a
+#  fault - the AAAA trap that motivated `ignore` is handled a layer down, by
+#  frey-media-dns filtering AAAA records for the container stack.
+[connection-frey-uplink]
+match-device=interface-name:{{ network_gateway.upstream.interface }}
+
+#  Deep power save is the usual reason an rtw88 USB adapter stops answering
+#  while still showing up on the bus. That failure is worse here than on a
+#  laptop: the AP radio is in master mode and cannot scan, so the uplink
+#  adapter going quiet leaves the van unable to look for any network at all.
+#  2 = disabled, 3 = enabled.
+wifi.powersave={{ 3 if network_gateway.upstream.powersave | bool else 2 }}
+
+#  Rank a hand-made uplink's default route where the declared profiles put
+#  theirs, rather than at NetworkManager's generic Wi-Fi default of 600.
+#  Otherwise two uplink profiles for the same place can disagree about which
+#  one carries traffic depending only on which was created by which tool.
+ipv4.route-metric={{ network_gateway.upstream.route_metric }}

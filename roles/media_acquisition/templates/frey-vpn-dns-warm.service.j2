@@ -1,0 +1,18 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Keep the indexer hostnames in the VPN's DNS cache
+Documentation=file:///usr/local/bin/frey-vpn-dns-warm
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frey-vpn-dns-warm warm
+# A failed warm is worth nothing and costs nothing - the next tick retries.
+SuccessExitStatus=0 1
+# Ten-odd lookups with one retry each, over a tunnel whose RTT floor is
+# ~900ms. Generous, but a run that outlives this is wedged.
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

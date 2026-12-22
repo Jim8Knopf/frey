@@ -1,0 +1,37 @@
+---
+# Turning the tool off must actually remove it. A disabled feature that leaves
+# its timer enabled keeps running the old script forever -- a setting correct
+# in the inventory is not a setting the host is obeying.
+#
+# The state directory is kept: it holds the running total of bytes reclaimed,
+# which is the only record of what this tool has done once the sidecars are
+# the only other copy.
+- name: Stop and disable the transcode timer
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - frey-transcode.timer
+  failed_when: false
+  when: not ansible_check_mode
+  tags: [media, media_library, transcode]
+
+- name: Remove the transcode files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/frey-transcode.timer
+    - /etc/systemd/system/frey-transcode.service
+    - /usr/local/bin/frey-transcode
+    - "{{ media_library.transcode.env_file }}"
+    - "{{ frey.base_dir }}/metrics/textfile/media_transcode.prom"
+  register: transcode_removed
+  tags: [media, media_library, transcode]
+
+- name: Reload systemd after removing the transcode units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: transcode_removed is changed
+  tags: [media, media_library, transcode]

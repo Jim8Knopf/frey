@@ -297,6 +297,276 @@ groups:
   # Neither is fixed by redeploying. The backlog is recovered by re-queueing
   # it: scripts/immich-reprocess.sh.
   # ============================================================================
+  - name: frey_vpn
+    rules:
+
+      - alert: FreyVpnClientsStranded
+        # Restarting Gluetun gives it a NEW network namespace and leaves every
+        # `network_mode: service:gluetun` client in the old one, with no route
+        # out. Nothing else in this file can see that: the containers stay
+        # `Up (healthy)` because their healthchecks talk to 127.0.0.1 inside
+        # the stale namespace, the probes get 502 from Traefik rather than a
+        # down router, and the download gate reads that 502 as a failed
+        # qBittorrent login and quietly stops resuming. It cost two days on
+        # 2026-12-02 with no alert firing anywhere.
+        expr: frey_vpn_clients_stranded > 0
+        # frey-vpn-netns-guard repairs this within a minute. Ten minutes of it
+        # therefore does not mean "Gluetun restarted" -- that is normal and
+        # self-healing -- it means the guard itself is not working, and that
+        # nothing has downloaded since. That is worth waking someone for.
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ go }} $value {{ og }} download client(s) are outside the VPN namespace'
+          description: >-
+            Gluetun restarted into a new network namespace and the clients did
+            not follow, and frey-vpn-netns-guard has not repaired it for ten
+            minutes. Nothing is downloading, and every container will still
+            report healthy. Check `frey-vpn-netns-guard status` for which ones
+            drifted and `systemctl status frey-vpn-netns-guard.timer`; the
+            manual repair is `docker compose -f
+            /opt/frey/stacks/media_acquisition/docker-compose.yml up -d
+            --no-deps --force-recreate <names>`.
+            roles/media_acquisition/README.md has the full diagnosis.
+
+      - alert: FreyVpnTunnelCannotConnect
+        # The tunnel cannot carry traffic and rotating it onto another Riseup
+        # endpoint has not fixed it. The metric is only 1 when this van has
+        # internet, so a Pi parked off-grid never raises it -- an unhealthy
+        # tunnel with no uplink is correct and self-healing.
+        #
+        # This is the alert that was missing on 2026-12-10: vpn06-ams accepted
+        # the tunnel, completed TLS, pushed a config and routed nothing, so
+        # Gluetun restarted the VPN 3,499 times over thirteen hours while
+        # every gateway stayed reachable, FreyContainerUnhealthy sat at
+        # warning, and nothing said the downloads were dead.
+        expr: frey_vpn_tunnel_failing == 1
+        # frey-riseup-renew rotates every ROTATE_COOLDOWN (4m) and walks eight
+        # gateways on three ports. Forty-five minutes is therefore about ten
+        # endpoints tried and rejected: not "a gateway died", which is normal
+        # and repaired unattended, but "no endpoint this van can reach works",
+        # which is either a venue that blocks every transport or rotation
+        # itself being broken. Both need a human.
+        for: 45m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'VPN tunnel cannot connect through any Riseup endpoint'
+          description: >-
+            Gluetun has failed its healthcheck continuously while the uplink
+            works, and endpoint rotation has not recovered it. Nothing is
+            downloading. `frey-riseup-renew status` names the endpoint in use;
+            `frey_vpn_endpoint_rotations_total` says whether rotation is even
+            running. Note that every gateway answering a TCP handshake proves
+            nothing -- an endpoint can complete TLS and route no traffic.
+            roles/media_acquisition/README.md has the diagnosis.
+
+      - alert: FreyVpnEndpointsExhausted
+        # Every endpoint in the menu has failed inside ENDPOINT_PENALTY. The
+        # rotation still works -- it ignores the memory once everything is in
+        # it rather than giving up -- but it has nothing left to prefer, which
+        # means the fault is almost certainly local to this venue rather than
+        # to Riseup.
+        expr: frey_vpn_endpoints_penalised >= {{ 8 * 3 }}
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} Riseup endpoints have failed recently'
+          description: >-
+            All eight gateways have failed on all three ports within the last
+            six hours. That pattern is a venue blocking outbound VPN rather
+            than Riseup being down -- check whether the uplink is behind a
+            captive portal or a transparent proxy before changing anything in
+            the stack.
+
+      - alert: FreyVpnNetnsGuardFailing
+        # The guard ran and could not fix it -- a compose failure, or the
+        # clients coming back into a namespace that is wrong again. Separate
+        # from the alert above so a repair that keeps bouncing is legible as
+        # itself rather than as a slow outage.
+        expr: frey_vpn_netns_guard_state{state="failed"} == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The VPN namespace guard has been failing to repair for 15m'
+          description: >-
+            frey-vpn-netns-guard found stranded clients and its recreate did
+            not take. Read `journalctl -u frey-vpn-netns-guard` -- the usual
+            cause is Compose refusing because the stack file and the running
+            containers disagree, which a full `--tags media_acquisition`
+            deploy settles.
+
+  # ============================================================================
+  # THE AUDIOBOOK PIPELINE
+  #
+  # A request crosses five services between "I want this book" and a file on
+  # disk. On 2026-12-08 four of them had been stuck since 27 October, and the
+  # reason nobody knew is that each fault was individually invisible: every
+  # container healthy, every probe green, and the only evidence a per-request
+  # error message inside one app's web UI.
+  #
+  # All warnings, deliberately. None of this is the gateway and none of it is
+  # a reason to buzz a phone at night - but all of it is a reason the thing
+  # someone asked for will never arrive.
+  #
+  # Series come from frey-audiobook-pipeline (media_acquisition).
+  # ============================================================================
+  - name: frey_audiobook
+    rules:
+
+      - alert: FreyAudiobookCollectorStale
+        # First, because every alert below is an expression over series this
+        # collector publishes, and a collector that stopped publishing makes
+        # all of them silently stop firing rather than fire. An absent metric
+        # and a blank panel raise no error anywhere.
+        expr: >-
+          absent(frey_audiobook_collector_last_run_seconds)
+          or (time() - frey_audiobook_collector_last_run_seconds) > 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The audiobook pipeline collector has not reported for an hour'
+          description: >-
+            Every other frey_audiobook alert is an expression over series this
+            collector writes, so while it is stale they cannot fire at all.
+            Check `systemctl status frey-audiobook-pipeline.timer` and run
+            `frey-audiobook-pipeline status` to see what it cannot reach.
+
+      - alert: FreyIndexerBansEscalating
+        # The distinction that cost a day. An indexer in backoff is the
+        # standing condition of a public-tracker setup and alerting on it
+        # would cry wolf forever. A ban whose DEADLINE KEEPS MOVING is a
+        # different thing: Prowlarr stamps disabledTill at failure+24h and
+        # every failed retry resets the whole day, so an advancing deadline
+        # means something is retrying into a fault rather than waiting for it
+        # to clear. Measured 2026-12-08: 1337x moved three times in five
+        # minutes because the gate revalidated it through a dead solver, and
+        # the retrying was what kept the ban alive.
+        expr: increase(frey_indexer_ban_escalations_total[1h]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} indexer ban deadline(s) pushed further out in the last hour'
+          description: >-
+            Something is retrying indexers into a fault instead of waiting for
+            it to clear, and each failed retry costs another 24 hours of
+            backoff. Check the Cloudflare solver first -- `frey_solver_wedged`
+            and `frey-vpn-netns-guard status` -- then the uplink, which is the
+            other thing that makes every retry fail. Do NOT run a search to
+            test it; that is the thing making it worse.
+
+      - alert: FreyMediaDirsUnwritable
+        # A bulk library copy over SSH lands as root with the group write bit
+        # missing, and the app that then tries to organise into it gets EACCES
+        # and gives up on the request while every container stays healthy.
+        # A deploy repairs it; this is for the days in between.
+        expr: frey_media_dirs_unwritable > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} media directories are not writable by the media group'
+          description: >-
+            Imports into these will fail with EACCES and the request will be
+            abandoned after its retries, with nothing unhealthy anywhere.
+            A `--tags media_acquisition` deploy repairs them, or by hand:
+            `sudo find /opt/frey/data/media -type d ! -perm -g=w -exec chown
+            media:media {} + -exec chmod 2775 {} +`.
+
+      - alert: FreyAudiobookImportFailing
+        expr: frey_audiobook_import_unit_failed == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'frey-audiobook-import has been failing for 30 minutes'
+          description: >-
+            Completed audiobook downloads are not being linked into the
+            library. A transient proxy 404 is tolerated by design -- Traefik
+            drops qBittorrent's router whenever Gluetun's healthcheck wobbles
+            -- so a unit still failed after 30 minutes is something else.
+            `sudo journalctl -u frey-audiobook-import` has it.
+
+      - alert: FreyReadmeabookPoolExhausted
+        # ReadMeABook leaks database connections: they sit idle for hours
+        # still holding a finished statement, until the pool is full and every
+        # request fails with a Prisma timeout. The limit cannot be raised --
+        # the image overwrites any DATABASE_URL pointing at 127.0.0.1 and
+        # treats any other host as an external database it must not start --
+        # so the only fix available is a restart, and the only useful thing to
+        # do is see it coming.
+        expr: >-
+          frey_readmeabook_db_connections_idle
+          >= 0.8 * frey_readmeabook_db_pool_limit
+        for: 20m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'ReadMeABook has {{ go }} $value {{ og }} idle database connections, near its pool limit'
+          description: >-
+            Leaked connections are filling the Prisma pool. When it is full,
+            every request fails with "Timed out fetching a new connection from
+            the connection pool" after 30s. `docker restart readmeabook`
+            clears it; it refills over several hours. Upstream bug -- the pool
+            size is fixed at 20 by the image.
+
+      - alert: FreyAudiobookRequestsStuck
+        # The symptom the user actually reports: "I asked for a book and
+        # nothing happened." Monitored authors with nothing wanted is not a
+        # quiet library, it is a pipeline that cannot search -- Chaptarr joins
+        # its missing query against the author's monitored flag, so an
+        # unmonitored author contributes nothing however many of its books are
+        # monitored. All eight were in that state on 2026-12-08, and Chaptarr
+        # accepts a PUT setting the flag, answers 202 and discards it, so this
+        # has to be fixed in its web UI.
+        expr: frey_chaptarr_authors_unmonitored > 0 and frey_chaptarr_wanted_missing == 0
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ go }} $value {{ og }} Chaptarr author(s) are unmonitored, so nothing will be searched for them'
+          description: >-
+            Chaptarr knows about these authors and will never search for any
+            of their books, because its missing query requires the author to
+            be monitored. Fix it in Chaptarr's web UI -- the API accepts the
+            change, returns 202 and discards it (v0.9.965). Long `for` on
+            purpose: this is a standing configuration fault, not an incident.
+
+  - name: frey_backfill
+    rules:
+
+      - alert: FreyBackfillNotProgressing
+        # frey-media-backfill refuses to search unless the uplink, the tunnel,
+        # DNS inside the tunnel, every indexer and the download queue all look
+        # healthy -- and refusing is the common, correct outcome. What is not
+        # healthy is refusing for days while things are still wanted, which
+        # means a gate is permanently shut: an indexer stuck banned, a link
+        # that never clears the loss threshold, or the timer not running.
+        #
+        # `> 0` on the timestamp keeps a fresh install quiet: it has never
+        # searched, and that is not yet a fault.
+        expr: |-
+          frey_backfill_last_search_seconds > 0
+          and (time() - frey_backfill_last_search_seconds) > {{ 60 * 60 * 48 }}
+          and frey_backfill_wanted_not_queued > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Nothing has been searched for 48h with {{ go }} $value {{ og }} items still wanted'
+          description: >-
+            The backlog is not being worked. `frey-media-backfill status` names
+            the gate that is shut -- most often `indexer-banned` (wait, never
+            retry: a failed retry re-stamps the 24h ban) or `quality` (the
+            uplink is too lossy to search without earning one). Check
+            `systemctl list-timers frey-media-backfill.timer` if the gate reads
+            open. roles/media_acquisition/README.md has the full list.
+
   - name: frey_immich
     rules:
 

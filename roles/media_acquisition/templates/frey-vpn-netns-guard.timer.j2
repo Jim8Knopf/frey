@@ -1,0 +1,19 @@
+[Unit]
+# Managed by Ansible role: media_acquisition
+Description=Re-check that the download clients share Gluetun's namespace
+Documentation=file:///usr/local/bin/frey-vpn-netns-guard
+
+[Timer]
+# After the stack has had a chance to come up, so the first run is not a
+# no-op against containers Compose has not created yet.
+OnBootSec=4min
+# Frequent on purpose, and cheap: one `docker inspect` for all six containers
+# plus a readlink each. The thing being guarded against produced a two-day
+# outage in which nothing downloaded and every container reported healthy, so
+# the trade is a fork a minute against that.
+OnUnitActiveSec={{ media_acquisition.netns_guard.interval }}
+AccuracySec=10s
+Unit=frey-vpn-netns-guard.service
+
+[Install]
+WantedBy=timers.target

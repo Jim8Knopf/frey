@@ -63,6 +63,7 @@ Run from the repo root on a machine that can reach the Pi:
 scripts/monitoring-check.sh            # every target up, rules loaded, collectors fresh
 scripts/monitoring-check.sh --test     # prove a notification reaches the phone
 scripts/identity-check.sh              # assert SSO is actually enforcing
+scripts/audiobook-check.sh             # why a requested audiobook has not arrived
 scripts/backup-check.sh                # restores a database and proves it opens
 scripts/media-check-updates.sh         # pinned image versions vs upstream (needs internet)
 scripts/test-portal-logic.py           # captive-portal accept logic, offline
@@ -119,9 +120,7 @@ network_gateway → rpi_nvme → service_proxy → security_baseline
   → identity        (creates authelia@file; a router naming an unknown
                      middleware is DROPPED, so the service 404s with a
                      perfectly healthy container)
-  → silverbullet → local_ai   (local_ai asserts its own entry in
-                               identity_services, so the identity key and the
-                               role name must be renamed together)
+  → silverbullet → immich
   → media_acquisition → media_library   (acquisition generates the *arr API
                                          keys library wires Seerr to)
   → wifi_portal → dashy
@@ -131,6 +130,26 @@ network_gateway → rpi_nvme → service_proxy → security_baseline
 Adding a module: role + `defaults/main.yml` + `tasks/main.yml` + `README.md`,
 then register it in `available` and list it in `enabled`. See
 `docs/ADDING_MODULES.md`.
+
+**`local_ai` is retired (2026-12-08) but still registered in `available`.** It
+held 3.85 GiB resident plus all 2 GiB of the host's zram swap while having
+served zero requests in its entire life, and having no swap headroom is what
+let one leaking container escalate into a host-wide I/O stall that made video
+unplayable. Re-enabling it is one line in `enabled` — don't, without
+re-measuring host memory first. Its `identity_services` entries are left in
+place deliberately: they are inert while nothing serves those hostnames, and
+keeping them makes restoring it a one-line change. It still asserts its own
+entry there, so if it ever comes back the identity key and the role name must
+be renamed together.
+
+**De-registering a module stops it DEPLOYING, not RUNNING.** The role stops
+executing, so nothing tears down what the last deploy created and the
+containers keep their restart policy forever — the same orphan trap
+`roles/local_ai` already documents for its individual components, one level
+up. Teardown is a separate one-shot playbook, `playbooks/local_ai_retire.yml`,
+idempotent and safe to re-run — and worth re-running once after the next
+monitoring deploy, which is when the `ai_observe` network finally has nothing
+attached.
 
 ### Where variables belong
 
@@ -236,11 +255,182 @@ network's own resolver. `frey-media-dns-upstream` falls back to that resolver
 while ours are unreachable; `frey-media-dns-upstream status` says which set is
 live. Don't go reading Prowlarr's logs until that says `preferred` or `uplink`.
 
+**Nothing downloading with every container `Up (healthy)` is the Gluetun
+namespace trap.** Restarting Gluetun gives it a *new* network namespace while
+every `network_mode: service:gluetun` client stays in the old one — no `tun0`,
+no route out. Only recreating a client moves it. Nothing reports this: the
+healthchecks pass because they talk to `127.0.0.1` inside the stale namespace,
+`docker inspect` still shows `container:<id>` matching (the ID survives a
+restart, only the namespace behind it changed), Traefik answers **502 not 404**
+because the router does exist, and `frey-media-gate` reads that 502 as
+`qBittorrent login failed` and refuses to resume — so every torrent stays
+stopped. The one honest test is the inode:
+`sudo readlink /proc/$(docker inspect -f '{{.State.Pid}}' <name>)/ns/net`,
+compared against Gluetun's. Repair with
+`docker compose up -d --no-deps --force-recreate qbittorrent prowlarr jackett byparr`.
+It caused a two-day outage on 2026-12-02 because the recreate sat *after* a
+`raise` that fired when the tunnel missed its 180s health wait. **Three
+independent layers now repair it unattended**: `frey-vpn-netns-guard.timer`
+(~1 min, depends on nothing but Docker — `frey-vpn-netns-guard status` shows
+the inodes), `frey-riseup-renew` on every run (≤1 h, reports `rejoined`), and
+the critical `FreyVpnClientsStranded` alert after 10 minutes, which means the
+*guard* is broken rather than that Gluetun restarted. The guard shares the
+Riseup helper's lock, because two concurrent `compose up --force-recreate`
+runs on one service is the only way it could do harm. The helper's timer now
+runs every **2 min**, not hourly. See `roles/media_acquisition/README.md`.
+
+**Nothing downloading with Gluetun `unhealthy` while every gateway answers is
+a dead *exit*, not a dead gateway.** A Riseup endpoint can complete TLS, push
+a config, bring `tun0` up and answer ICMP on its own tunnel address while
+forwarding nothing onwards. On 2026-12-10 that cost thirteen hours and 3,499
+VPN restarts against one endpoint, with `generate_204` answering 204 on the
+host throughout. **Gluetun does not fail over**: it parses `riseup.conf`,
+takes the FIRST `remote` as its only endpoint and renders
+`/etc/openvpn/target.ovpn` with that one line, so a 24-remote profile dials
+one `address:port` forever and the other 23 are a menu, not a fallback chain
+(`docker exec gluetun grep '^remote ' /etc/openvpn/target.ovpn` is the proof).
+Failing over is therefore `frey-riseup-renew`'s job, and it now rotates to
+another `(gateway, port)` whenever the healthcheck fails `UNHEALTHY_STREAK`
+times **and** the van has internet — never off-grid, where every endpoint
+fails alike. It remembers failures for 6 h in `/run/frey-riseup-endpoints.json`,
+because `rank()` orders by latency and the broken gateway was the nearest, so
+without that memory every rewrite re-elects it — which is exactly what the
+13:14 rewrite did that day. **Reachability cannot see this fault**: all eight
+gateways accepted TCP/80 the whole time, which is the same "a reachable port
+is not a usable transport" trap as the port-80 proxy, one layer further out.
+`frey-riseup-renew status` now answers it directly (it used to run a full pass
+and print `unchanged`, which was true of the profile and silent about the
+tunnel), and `FreyVpnTunnelCannotConnect` fires critical after 45 min.
+
+**Nothing in any *arr searches its own back catalogue**, so a missing-episode
+backlog never shrinks on its own: RSS Sync only shows what indexers publish
+*now*. `frey-media-backfill` drains it, three items every 30 minutes, and
+`frey-media-backfill status` names the gate that is shut. **Never "just search
+everything missing"** — Prowlarr stamps `disabledTill` at failure+24h and every
+failed retry resets the full day — and **escalates** it (+15min, +3h, +6h,
++24h, +24h across five indexers on 2026-12-05), so one search on a lossy link
+banned all seven on 2026-12-04. That is why nine gates (uplink, metered,
+loss/RTT, tunnel, DNS *inside the tunnel*, existing bans, *arr indexer health,
+queue saturation, backoff) sit in front of it and a skipped run is the normal
+outcome. It also releases old blocklist entries, because Cleanuparr's reap loop
+otherwise exhausts every candidate release for an episode and it can never be
+grabbed again.
+
+**Before testing an indexer, prove the tunnel's resolver answers.** Both
+`frey-media-backfill` and `frey-media-gate`'s revalidation do, via
+`tunnel_dns_is_answering()`, because revalidating into a dead resolver is what
+escalated those bans — and the resolver is intermittent. The probe must be a
+**random label under a real domain** (`frey-dnsprobe-<rand>.cloudflare.com`):
+a known hostname answers from **cache** long after the upstream died
+(`archive.org` resolved while every fresh name timed out, and
+`getent hosts apibay.org` succeeded minutes after Prowlarr failed on that very
+name), and a reserved TLD like `.invalid` is answered **locally** without ever
+consulting the upstream. Read the **output**, not the exit status — `nslookup`
+exits non-zero for NXDOMAIN as well as for a timeout.
+
+**An audiobook request crosses five services, and a fault in any of them is
+invisible.** Four sat unfulfilled from 27 October to 8 December 2026 because
+each fault looked like nothing: Byparr's pid cgroup refused forks so the only
+Cloudflare-tagged indexer failed every check; the gate's revalidation then
+re-banned it every retry, because Prowlarr resets `disabledTill` to
+failure+24h on each failure — **a ban that exists is normal here, a ban whose
+deadline keeps moving is the fault**; 130 directories in the shared media tree
+were root-owned without group write, so imports died with `EACCES`; and all
+eight Chaptarr authors were unmonitored, which makes `wanted/missing` 0 and
+means nothing is ever searched. `frey-audiobook-pipeline` now exports all of
+that (`frey-audiobook-pipeline status`), with `scripts/audiobook-check.sh` as
+the on-demand half. **Read the AGE of an error, not just its existence** — two
+of the four messages on screen that day were six days stale, and reading them
+as current sent the diagnosis to the wrong service twice.
+
+**Chaptarr's image ships no `curl`,** only GNU wget — which is why its
+healthcheck is disabled, and why anything talking to it over
+`docker exec curl` exits 127 and fails *silently*: the caller reads it as "the
+app is not answering" and skips it. That is how `chaptarr` sat in
+`backfill.services` doing nothing. Use the curl-or-wget form the backfill and
+the collector both carry.
+
 **The Pi 5 has no hardware video encoder.** Every transcode is software and
 competes with the gateway for CPU, so quality profiles chase direct play
-(H.264 + AAC, 1080p, reject 2160p/HDR-only/AV1) rather than relying on
+(H.264 + AAC, 1080p, reject 2160p/HDR-only/AV1/VC-1) rather than relying on
 transcoding. Don't "improve" the profiles toward higher quality without
 accounting for that.
+
+**VC-1 is the one codec that cannot be streamed from this host at all**, and
+it is a hard reject for that reason. Nothing decodes it in hardware here and
+no browser or TV app direct-plays it, so it forces a software decode *and* a
+software encode. Measured 2026-12-08 on an **idle** Pi, a 1080p VC-1 REMUX
+transcoded at **0.86x realtime** — 21 fps against the 23.976 needed. Below
+1.0x nothing hides it, and every seek restarts the transcode. HEVC is
+penalised rather than banned because the Pi 5 *does* decode it in hardware;
+don't ban them alike. A VC-1 file already on disk is not fixed by the policy,
+and Radarr won't replace it either — `Remux-1080p` outranks the `HD-1080p`
+profile's `Bluray-1080p` cutoff, so a WEB-DL reads as a downgrade and is
+refused. Delete the file, drop `Remux-1080p` from the profile, or play it in
+VLC / Jellyfin Media Player, which decode it locally so Jellyfin streams the
+file untouched.
+
+**"Video is not smooth" is often not a media fault at all.** The same symptom
+is what host memory exhaustion looks like from the sofa — see the solver
+starvation trap under Monitoring. Check `free -m`, iowait and
+`docker ps | grep unhealthy` before touching anything in the media stack.
+
+**A file that needs transcoding is a file that cannot be watched**, so
+`frey-transcode` converts those once, offline, and every later play is a
+direct play. It runs ffmpeg *inside the jellyfin container* — not because that
+is convenient but because the container is capped at 2.0 of 4 cores, so a
+three-hour encode structurally cannot starve the gateway. It runs on the Pi
+rather than a laptop because the 2.4 GHz link is slower than the slow CPU:
+28 GB each way at ~35 Mbit/s costs more than encoding at 0.8x realtime does.
+`veryfast` is measured-best here (`medium` is 2.2x slower and produced a
+*bigger* file). It unmonitors the movie in Radarr **before** encoding, because
+a monitored movie whose file has dropped below the profile cutoff is one RSS
+run away from re-downloading the 28 GB original. Timer ships disabled; see
+`roles/media_library/README.md`.
+
+**A tool that has been deployed for two weeks is not a tool that has run.**
+`frey-transcode` shipped on 2026-12-08, reported `gates: clear`, and the one
+file it existed for was still VC-1 on 2026-12-21 — Jellyfin logged six
+abandoned transcodes of it at 0.885x the night before. Three separate faults
+were waiting for the first live run, and none of them is visible from
+`status` or `--dry-run`:
+
+- **`--only` is how you convert the film somebody is waiting for.** The scan
+  returns the library in `os.walk` order and `max_per_run` is 1, so a bare
+  `run` converts whichever file the walk reached first — which was a different
+  film, three runs and ~8 hours away from this one.
+- **The library is mounted read-only in jellyfin**, so an encode aimed beside
+  the original dies on `Error opening output … Read-only file system` the
+  instant ffmpeg opens it. It is staged in `/transcodes` instead — read-write,
+  same filesystem, so the swap is still two renames.
+- **Run by hand, the Radarr guard was inert.** The key lives in an
+  `EnvironmentFile` that only the systemd unit loads, and an empty key read
+  downstream as "Radarr does not know this movie". It now reads that file
+  itself and **refuses** without a key. Related: `--tags transcode` used to
+  overwrite that file with an *empty* key, because `media_secrets` is built by
+  tasks that did not carry the tag — a green `changed=1` that disarmed the
+  guard. **Any template rendering a secret behind `| default('')` can do
+  this**; the task now refuses to write an empty value at all.
+
+And a fourth, found only by letting the conversion finish: **CRF promises
+nothing about bitrate.** Half the candidate rule is "this bitrate is above
+what the AP carries", and a 245-minute CRF 20 encode of LOTR 1978 produced
+**15.1 Mbps** against a 4.5 Mbps estimate — fixing the codec and leaving the
+bandwidth problem one notch under the threshold that had selected the file.
+1978 hand-drawn animation is full of grain, and grain is the most expensive
+thing there is at a fixed quality target. `max_output_mbps` now applies VBV,
+and because a converted file is never re-converted automatically, one that
+*misses* the target is reported (`status`, `frey_transcode_over_budget`)
+rather than silently dropped from the scan. Calibrate against what actually
+plays here: 3.2 Mbps (Fellowship) to 8.2 Mbps (Rings of Power) are watched
+through without complaint, so the re-encode targeted that band and landed at
+6.7 Mbps.
+
+**Jellyfin picks the new file up on its own** — `EnableRealtimeMonitor` plus
+two renames in a watched directory gave a refresh 55 s after the swap, with
+`MovieMetadataService: File changed, pruning extracted data`. That re-probe is
+load-bearing: Jellyfin decides whether to transcode from its *cached*
+`MediaStreams`, so without it the server keeps believing the file is VC-1.
 
 ### Monitoring
 
@@ -261,6 +451,32 @@ a systemd timer on the host. **Anything writing a `.prom` file into
 that is the seam for future van sensors.
 
 Two severities only: `critical` buzzes, `warning` arrives silently.
+
+**A container starving against its memory cap is worse than one that dies, and
+it is reported only as a warning.** On 2026-12-08 Byparr held 99.5% of its
+2 GiB cap with 103,589 `max` reclaim events in `memory.events` — and
+`oom_kill 0`. Nothing killed it, so `restart: unless-stopped` never applied
+and it starved in place for 17 hours.
+
+The cap bounds the container and nothing else, so the damage is global: **the
+host's only swap device is 2 GiB of zram, which is compressed RAM, not disk.**
+Once it is full there is no overflow left, so the kernel evicts file-backed
+pages and they refault immediately — ~230 MB/s of reads, 70% iowait, 0% idle,
+12–17 processes blocked. What this looks like to a user is **video that will
+not play**, in a module that is not at fault.
+
+Three things to carry forward:
+
+- **`FreyContainerUnhealthy` detected it correctly and silently.** It is a
+  warning, so nothing buzzed. Detection was never the gap; acting on it was.
+  `frey-vpn-netns-guard`'s solver arm now repairs it unattended, on pids,
+  memory or health — see `roles/media_acquisition/README.md`.
+- **Judge a cap by `memory.peak` and `memory.events`, never by idle
+  `docker stats`.** `oom_kill 0` beside a large `max` count is the signature of
+  starvation rather than of a healthy limit.
+- **Swap being full is not itself the alert-worthy state — having no headroom
+  is.** Re-measure host memory after *any* module lands; the previous
+  rightsizing was undone by other containers growing around it.
 
 **Unsafe shutdowns are the live hardware concern on this van** — the NVMe's own
 count of times power was cut rather than halted. Every one is a chance of SQLite
@@ -369,7 +585,10 @@ A pure Jinja reference like `"{{ vault_x | default('') }}"` is fine.
   Cloning a live root filesystem is safe on a fresh install, not once databases
   are running. `playbooks/nvme_migrate.yml` is destructive and not part of a
   normal deploy; on an already-migrated Pi it detects that and ends cleanly, so
-  sweeping every playbook in `playbooks/` is safe.
+  sweeping every playbook in `playbooks/` is safe. The same holds for
+  `local_ai_retire.yml` and `rebind_container_limits.yml` — both are one-shot
+  and idempotent. CI now syntax-checks `playbooks/*.yml` by glob, so a new one
+  is covered without editing the workflow.
 - Don't reference anything under `archive/legacy-stack/`. It is the previous
   stack, kept for reference, and is not on the role path.
 - Don't pin a `:latest` image. Everything is version-pinned because an

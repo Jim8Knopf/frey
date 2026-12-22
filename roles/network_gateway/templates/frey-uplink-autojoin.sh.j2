@@ -26,11 +26,11 @@ set -uo pipefail
 
 UPLINK="{{ network_gateway.upstream.interface }}"
 DOWNSTREAM="{{ network_gateway.downstream.interface }}"
-DECLARED_PREFIX="{{ network_gateway.upstream.connection_prefix }}"
 OPEN_PREFIX="{{ network_gateway.upstream.autojoin_open.profile_prefix }}"
 MIN_SIGNAL="{{ network_gateway.upstream.autojoin_open.min_signal }}"
 MAX_PROFILES="{{ network_gateway.upstream.autojoin_open.max_profiles }}"
 FAIL_TTL="{{ network_gateway.upstream.autojoin_open.failure_backoff_seconds }}"
+FAIL_TTL_MAX="{{ network_gateway.upstream.autojoin_open.failure_backoff_max_seconds }}"
 UNUSABLE_GRACE="{{ network_gateway.upstream.autojoin_open.unusable_grace_seconds }}"
 SCAN_SETTLE="{{ network_gateway.upstream.autojoin_open.scan_settle_seconds }}"
 PRIORITY="{{ network_gateway.upstream.autojoin_open.autoconnect_priority }}"
@@ -44,7 +44,37 @@ DENYLIST=(
 {% endfor %}
 )
 
+# Glob patterns for SSIDs that are an appliance's own onboarding AP rather
+# than a network. They are often the strongest open signal in range, so
+# without this they win the selector and the radio is spent associating
+# with a television.
+DENY_PATTERNS=(
+{% for pattern in network_gateway.upstream.autojoin_open.ssid_deny_patterns | default([]) %}
+  {{ pattern | quote }}
+{% endfor %}
+)
+
 log() { logger -t frey-uplink-autojoin -- "$1"; echo "$1"; }
+
+# Which profiles this script may act on, decided by BEHAVIOUR rather than by
+# name. Matching on a name prefix meant only profiles the role or the
+# selector created were recognised, so a network joined with plain
+# `nmcli device wifi connect` - the normal thing to do when parked somewhere
+# new - was invisible here: the selector would build a second,
+# opportunistic profile for an SSID that already had a working one, and a
+# dead one was never abandoned. Both are silent faults.
+#
+# FreyHub is never a candidate regardless: its SSID is refused outright by
+# is_denied, and nothing below looks at any interface but the uplink.
+profile_autoconnects() {
+  [ "$(nmcli -g connection.autoconnect connection show "$1" 2>/dev/null)" = yes ]
+}
+
+# Ours to cycle: the selector made it, or NetworkManager brings it up by
+# itself - which includes every hand-made profile.
+is_managed_profile() {
+  [[ "$1" == "${OPEN_PREFIX}-"* ]] || profile_autoconnects "$1"
+}
 
 # nmcli --terse escapes a literal colon inside a value as '\:'. Asking for SSID
 # LAST means everything from the third field on is the SSID, however many
@@ -55,6 +85,57 @@ slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9_-' '-' | cut -c1-32; }
 ssid_key() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 
 mkdir -p "${STATE_DIR}/failed" "${STATE_DIR}/paused" || exit 1
+
+# A network that just refused us is skipped until the backoff expires, so a
+# broken-but-strong AP cannot pin the uplink down by always winning on signal.
+#
+# The window DOUBLES per consecutive failure, capped at FAIL_TTL_MAX. A flat
+# window only ever delays the next attempt, so an AP that is permanently dead
+# is re-attempted for as long as the van is parked beside it, and every
+# attempt takes the radio out of service for ~26s. With a flat window equal
+# to the timer interval it is re-attempted on literally the next run: 230
+# attempts over 15h15m against one dead vehicle AP, reaching nothing else.
+#
+# The count lives in the marker file; the timestamp is still its mtime.
+# Markers written before this existed are empty, which reads back as one
+# failure and so behaves exactly as the old flat window did.
+fail_count() {
+  local marker="${STATE_DIR}/failed/$1" n
+  [ -f "${marker}" ] || { printf '0'; return; }
+  read -r n < "${marker}" 2>/dev/null || n=""
+  [[ "${n}" =~ ^[1-9][0-9]*$ ]] || n=1
+  printf '%s' "${n}"
+}
+
+backoff_window() {
+  local count="$1" window="${FAIL_TTL}" i
+  for (( i = 1; i < count; i++ )); do
+    window=$(( window * 2 ))
+    if [ "${window}" -ge "${FAIL_TTL_MAX}" ]; then
+      window="${FAIL_TTL_MAX}"
+      break
+    fi
+  done
+  printf '%s' "${window}"
+}
+
+record_failure() {
+  local marker="${STATE_DIR}/failed/$1" count
+  count=$(( $(fail_count "$1") + 1 ))
+  printf '%s\n' "${count}" > "${marker}" || log "could not record failure for $1"
+}
+
+is_backed_off() {
+  local key marker now age count window
+  key="$(ssid_key "$1")"
+  marker="${STATE_DIR}/failed/${key}"
+  [ -f "${marker}" ] || return 1
+  now="$(date +%s)"
+  age=$(( now - $(stat -c %Y "${marker}" 2>/dev/null || echo 0) ))
+  count="$(fail_count "${key}")"
+  window="$(backoff_window "${count}")"
+  [ "${age}" -lt "${window}" ]
+}
 
 # Saved profiles temporarily have autoconnect disabled to prevent NM from
 # immediately selecting the same broken connection. Persist UUID + timestamp
@@ -125,10 +206,10 @@ if [ -n "${state_num}" ] && [ "${state_num}" -ge 40 ] && [ "${state_num}" -le 10
   if [ "${state_num}" = 100 ]; then
     profile="$(nmcli -g GENERAL.CONNECTION device show "${UPLINK}" 2>/dev/null || true)"
     connectivity="unknown"
-    if [ "${UNUSABLE_GRACE}" -gt 0 ] && [[ "${profile}" == "${OPEN_PREFIX}-"* || "${profile}" == "${DECLARED_PREFIX}-"* ]]; then
+    if [ "${UNUSABLE_GRACE}" -gt 0 ] && is_managed_profile "${profile}"; then
       connectivity="$(nmcli networking connectivity check 2>/dev/null || true)"
     fi
-    if [[ "${profile}" == "${OPEN_PREFIX}-"* || "${profile}" == "${DECLARED_PREFIX}-"* ]] && { [ "${connectivity}" = limited ] || [ "${connectivity}" = none ]; }; then
+    if is_managed_profile "${profile}" && { [ "${connectivity}" = limited ] || [ "${connectivity}" = none ]; }; then
       ssid="$(nmcli -g 802-11-wireless.ssid connection show "${profile}" 2>/dev/null || true)"
       key="$(ssid_key "${ssid}")"
       now="$(date +%s)"
@@ -136,7 +217,7 @@ if [ -n "${state_num}" ] && [ "${state_num}" -ge 40 ] && [ "${state_num}" -le 10
       if [ "${old_key}" != "${key}" ] || ! [[ "${since}" =~ ^[0-9]+$ ]] || [ "${since}" -gt "${now}" ]; then
         printf '%s %s\n' "${key}" "${now}" > "${health_file}"
       elif [ -n "${ssid}" ] && [ $((now - since)) -ge "${UNUSABLE_GRACE}" ]; then
-        if [[ "${profile}" == "${DECLARED_PREFIX}-"* ]]; then
+        if profile_autoconnects "${profile}"; then
           uuid="$(nmcli -g connection.uuid connection show "${profile}" 2>/dev/null || true)"
           auto="$(nmcli -g connection.autoconnect connection show "${profile}" 2>/dev/null || true)"
           if [[ ! "${uuid}" =~ ^[0-9a-fA-F-]{36}$ ]] || [ "${auto}" != yes ]; then
@@ -155,7 +236,7 @@ if [ -n "${state_num}" ] && [ "${state_num}" -ge 40 ] && [ "${state_num}" -le 10
           fi
         fi
         log "network '${ssid}' has been ${connectivity} for ${UNUSABLE_GRACE}s; trying another"
-        touch "${STATE_DIR}/failed/${key}"
+        record_failure "${key}"
         nmcli connection down "${profile}" >/dev/null 2>&1 || log "could not disconnect '${profile}'"
         rm -f "${health_file}"
       fi
@@ -184,12 +265,19 @@ fi
 
 # Declared profiles are NetworkManager's job, not ours. Collect their SSIDs so
 # a vault network is never shadowed by an opportunistic profile for it.
+# Any profile NetworkManager brings up by itself already owns its SSID, so
+# the selector must not build a second profile for it. Tested by autoconnect
+# rather than by name - the old grep for the declared prefix both matched
+# the prefix ANYWHERE in a name and missed every profile made with the stock
+# nmcli tools, which are now first-class here.
 declared_ssids=()
 while IFS= read -r name; do
   [ -n "${name}" ] || continue
+  [[ "${name}" == "${OPEN_PREFIX}-"* ]] && continue
+  profile_autoconnects "${name}" || continue
   ssid="$(nmcli -g 802-11-wireless.ssid connection show "${name}" 2>/dev/null || true)"
   [ -n "${ssid}" ] && declared_ssids+=("${ssid}")
-done < <(nmcli -g NAME connection show 2>/dev/null | grep -F "${DECLARED_PREFIX}" || true)
+done < <(nmcli -g NAME connection show 2>/dev/null)
 
 is_declared() {
   local want="$1" s
@@ -208,15 +296,24 @@ is_denied() {
   return 1
 }
 
-# A network that just refused us is skipped until the backoff expires, so a
-# broken-but-strong AP cannot pin the uplink down by always winning on signal.
-is_backed_off() {
-  local marker now age
-  marker="${STATE_DIR}/failed/$(ssid_key "$1")"
-  [ -f "${marker}" ] || return 1
-  now="$(date +%s)"
-  age=$(( now - $(stat -c %Y "${marker}" 2>/dev/null || echo 0) ))
-  [ "${age}" -lt "${FAIL_TTL}" ]
+# Matched case-insensitively and against the WHOLE SSID, so a pattern has to
+# describe the entire name rather than merely occur in it. nocasematch is
+# scoped to this function: leaving it on would silently change every other
+# [[ == ]] comparison in the script, including the profile-prefix tests that
+# decide whether a connection is ours to touch.
+is_pattern_denied() {
+  local want="$1" pattern rc=1
+  shopt -s nocasematch
+  for pattern in ${DENY_PATTERNS[@]+"${DENY_PATTERNS[@]}"}; do
+    # Unquoted on purpose: that is what makes the value a glob, not a literal.
+    # shellcheck disable=SC2053
+    if [[ "${want}" == ${pattern} ]]; then
+      rc=0
+      break
+    fi
+  done
+  shopt -u nocasematch
+  return "${rc}"
 }
 
 best_ssid=""
@@ -238,6 +335,7 @@ for line in "${scan[@]}"; do
   [[ "${signal}" =~ ^[0-9]+$ ]] || continue
   [ "${signal}" -ge "${MIN_SIGNAL}" ] || continue
   is_denied "${ssid}" && continue
+  is_pattern_denied "${ssid}" && continue
   is_declared "${ssid}" && continue
   is_backed_off "${ssid}" && continue
 
@@ -254,7 +352,8 @@ fi
 # ---------------------------------------------------------------------
 # Join it.
 # ---------------------------------------------------------------------
-name="${OPEN_PREFIX}-$(slug "${best_ssid}")-$(ssid_key "${best_ssid}")"
+best_key="$(ssid_key "${best_ssid}")"
+name="${OPEN_PREFIX}-$(slug "${best_ssid}")-${best_key}"
 log "joining open network '${best_ssid}' (signal ${best_signal}) as ${name}"
 
 if ! nmcli -g NAME connection show 2>/dev/null | grep -Fxq "${name}"; then
@@ -264,7 +363,7 @@ if ! nmcli -g NAME connection show 2>/dev/null | grep -Fxq "${name}"; then
         ssid "${best_ssid}" \
         autoconnect no >/dev/null 2>&1; then
     log "could not create a profile for '${best_ssid}'"
-    touch "${STATE_DIR}/failed/$(ssid_key "${best_ssid}")"
+    record_failure "${best_key}"
     exit 0
   fi
 fi
@@ -289,10 +388,11 @@ if nmcli connection up "${name}" ifname "${UPLINK}" >/dev/null 2>&1; then
   # portal answers DHCP and then intercepts everything until you sign in from
   # a phone, and that counts as joined.
   log "joined '${best_ssid}' on ${UPLINK} (address ${addr:-none yet})"
-  rm -f "${STATE_DIR}/failed/$(ssid_key "${best_ssid}")"
+  rm -f "${STATE_DIR}/failed/${best_key}"
 else
-  log "failed to join '${best_ssid}'; backing off for ${FAIL_TTL}s"
-  touch "${STATE_DIR}/failed/$(ssid_key "${best_ssid}")"
+  record_failure "${best_key}"
+  fails="$(fail_count "${best_key}")"
+  log "failed to join '${best_ssid}'; failure ${fails}, backing off for $(backoff_window "${fails}")s"
   nmcli connection delete "${name}" >/dev/null 2>&1 || true
   exit 0
 fi

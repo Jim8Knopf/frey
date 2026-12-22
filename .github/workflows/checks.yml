@@ -23,11 +23,18 @@ jobs:
           python -m pip install 'ansible-core>=2.19,<2.22' PyYAML Jinja2
           ansible-galaxy collection install -r requirements.yml
       - name: Validate playbook syntax
+        # Globbed, not listed, for the same reason the test step below is: the
+        # two playbooks named here silently excluded rebind_container_limits.yml
+        # for as long as it existed, because adding a playbook and adding a line
+        # here are two separate acts and the second is easy to forget. A new
+        # playbooks/*.yml is now covered with no change to this file.
         run: |
           printf '%s\n' ci-placeholder > "$RUNNER_TEMP/vault-password"
           export ANSIBLE_VAULT_PASSWORD_FILE="$RUNNER_TEMP/vault-password"
-          ansible-playbook playbooks/site.yml --syntax-check
-          ansible-playbook playbooks/nvme_migrate.yml --syntax-check
+          for playbook in playbooks/*.yml; do
+            echo "== $playbook"
+            ansible-playbook "$playbook" --syntax-check
+          done
       - name: Validate YAML, JSON, and shell scripts
         run: |
           python3 scripts/check-repository-files.py
