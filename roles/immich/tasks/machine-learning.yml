@@ -23,14 +23,25 @@
 # and frey-metrics turns the same facts into an alert.
 # ============================================================================
 
+# Both files, not just the graph. Under any revision but "main" a part
+# directory holds a small model.onnx and its weights beside it in
+# model.safetensors - the graph is a few hundred KB of a model that is
+# hundreds of MB, and it lands first. Checking the graph alone therefore
+# reports "cached" while the weights are still downloading, which is the same
+# false green this whole file exists to remove. "main" ships one
+# self-contained model.onnx and has no weights file.
 - name: Check that every machine-learning model is on disk
   ansible.builtin.stat:
     path: >-
-      {{ immich.appdata_dir }}/model-cache/{{ item.0.task }}/{{ item.0.name }}/{{
-        (immich.ml.model_revision ~ '/') if immich.ml.model_revision != 'main' else '' }}{{ item.1 }}/model.onnx
-  loop: "{{ immich.ml.models | subelements('parts') }}"
+      {{ immich.appdata_dir }}/model-cache/{{ item.0.0.task }}/{{ item.0.0.name }}/{{
+        (immich.ml.model_revision ~ '/') if immich.ml.model_revision != 'main' else '' }}{{ item.0.1 }}/{{ item.1 }}
+  loop: "{{ immich.ml.models | subelements('parts') | product(immich_model_required_files) | list }}"
   loop_control:
-    label: "{{ item.0.task }}/{{ item.0.name }}/{{ item.1 }}"
+    label: "{{ item.0.0.task }}/{{ item.0.0.name }}/{{ item.0.1 }}/{{ item.1 }}"
+  vars:
+    immich_model_required_files: >-
+      {{ ['model.onnx'] if immich.ml.model_revision == 'main'
+         else ['model.onnx', 'model.safetensors'] }}
   register: immich_model_files
 
 - name: Start from no missing models
@@ -39,10 +50,12 @@
 
 - name: Note which machine-learning models are missing
   ansible.builtin.set_fact:
-    immich_models_missing: "{{ immich_models_missing + [item.item.0.task ~ '/' ~ item.item.0.name ~ '/' ~ item.item.1] }}"
+    immich_models_missing: >-
+      {{ immich_models_missing + [item.item.0.0.task ~ '/' ~ item.item.0.0.name
+         ~ '/' ~ item.item.0.1 ~ '/' ~ item.item.1] }}
   loop: "{{ immich_model_files.results | rejectattr('stat.exists') | list }}"
   loop_control:
-    label: "{{ item.item.0.task }}/{{ item.item.0.name }}/{{ item.item.1 }}"
+    label: "{{ item.item.0.0.task }}/{{ item.item.0.0.name }}/{{ item.item.0.1 }}/{{ item.item.1 }}"
 
 - name: Report missing machine-learning models
   ansible.builtin.debug:

@@ -19,7 +19,11 @@
       "minScore": {{ immich.face.min_score | float }},
       "maxDistance": {{ immich.face.max_distance | float }},
       "minFaces": {{ immich.face.min_faces | int }}
-    }
+    },
+{# Pinned so an image bump cannot change the model and silently invalidate
+   every embedding - see immich.ml.clip_model. #}
+    "clip": {"modelName": {{ immich.ml.clip_model | to_json }}},
+    "ocr": {"modelName": {{ immich.ml.ocr_model | to_json }}}
   },
   "job": {
     "faceDetection": {"concurrency": {{ immich.concurrency.face_detection | int }}},

@@ -8,6 +8,16 @@ folder together; see https://docs.immich.app/administration/backup-and-restore/.
 The database password is generated once on the host and must be backed up too.
 Do not reuse a legacy database without a tested migration and matching password.
 
+The database runs **PostgreSQL 19**, moved off the end-of-life 14 on
+2026-12-22 with Immich's `-upgrade` image, which runs an in-place `pg_upgrade`
+the first time it starts against an older data directory. Immich v4 deprecates
+anything below 18 in v5. Upstream says staying on the `-upgrade` tag afterwards
+is fine, and this role does, because dropping it costs another cluster restart
+for nothing. Upgrading is not a thing to do casually from a van: bring the
+stack down first, and take both a `pg_dumpall` and a cold copy of
+`appdata/immich/postgres` before starting, because the upgrade rewrites that
+directory in place.
+
 Deploy identity first, then Immich and Dashy. The initial local administrator must be created from a trusted device listed in
 `frey.trusted_devices` (currently the admin laptop). Sign in with that local account and link it to Frey SSO in User Settings
 before signing in with SSO. Immich may otherwise create a separate user when
@@ -20,8 +30,10 @@ The policy is checked at SSO login; removing a group does not revoke existing
 Immich sessions or disable a local password. Maps require an external tile
 service.
 
-OAuth is managed in the Immich config file, so Immich disables editing system
-settings in its UI. Change settings through the role instead. Run
+OAuth is managed in the Immich config file. Since v4.0.0 that file freezes only
+the settings it names, rather than the whole admin UI, so anything it omits is
+editable in the browser again and is then stored in the database. Change
+anything the role owns through the role. Run
 `scripts/immich-check.sh` after deployment to check routing, features, OAuth
 discovery, the model cache, a real inference request and face-detection
 coverage. Test the web and mobile OAuth flows, upload and download a photo,
@@ -107,6 +119,36 @@ A damaged file is still partly recoverable: `ffmpeg` decodes one with
 viewable image with artefacts where the data is lost. That rewrites an
 original, so it is a deliberate choice and not something any deploy does.
 
+### The model names are in `config.json`, not left to the image
+
+`immich.ml.clip_model` and `immich.ml.ocr_model` are written into
+`config.json`, and `immich.ml.models` — the list the deploy-time check and the
+collector verify — reads the same two variables, so the set checked and the
+set the server asks for cannot drift apart.
+
+That matters because a model name the config file omits follows whatever the
+running image defaults to, and **v4.0.0 moved the CLIP default** from
+`ViT-B-32__openai` to `ViT-B-16-SigLIP2__webli`. A new CLIP model invalidates
+every smart-search embedding in the library, and nothing anywhere reports it:
+the containers stay healthy, `/api/server/features` still says
+`smartSearch: true`, and the only symptom is search quietly not finding
+things. Inheriting that from an image bump is the failure; choosing it is
+fine.
+
+It was chosen, on 2026-12-22, and the library was re-indexed against it. The
+cost is real and worth knowing before changing it again:
+
+- **~1.1 GB of model to download** (369 MB visual weights, 736 MB textual),
+  so it needs an uplink, and the textual half is the big one.
+- **Roughly 4x the CPU per asset.** ViT-B-16 reads 196 patches per image where
+  ViT-B-32 read 49, on a host whose ML container is capped at three of four
+  cores so FreyHub keeps working.
+- **A full re-index**, driven by `scripts/immich-reprocess.sh smartSearch
+  --force`. Smart search returns nothing useful for the assets not yet
+  re-encoded, so it is in-progress rather than broken.
+
+Do it parked, with an uplink, and expect it to run overnight.
+
 ### `model_revision` is the tripwire
 
 `immich.ml.model_revision` is `v2`, not the image default `main`. `v2` selects
@@ -133,10 +175,12 @@ the van's network feel broken while photos are being scanned.
 
 ### Tuning thresholds is the *last* step, not the first
 
-`IMMICH_CONFIG_FILE` makes the entire admin UI read-only — no `system-config`
-row is written at all — so every setting absent from `config.json` is frozen at
-the upstream default and cannot be changed from the browser. `immich.face.*`
-exists so these are tunable through the role.
+`IMMICH_CONFIG_FILE` freezes the settings `config.json` names. Up to v3 it
+froze the entire admin UI and wrote no `system-config` row at all; from v4.0.0
+a setting the file omits is editable in the browser again and is stored in the
+database. What has not changed is that a setting absent from the file is not
+this role's: before v4 it was stuck at the upstream default, and now it can
+also be changed from a browser. `immich.face.*` exists so these are ours.
 
 They are restated upstream defaults, deliberately:
 

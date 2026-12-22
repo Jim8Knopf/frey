@@ -16,6 +16,11 @@ services:
       TZ: {{ frey.timezone }}
     volumes:
       - {{ (immich.data_dir ~ ':/data') | to_json }}
+      # v4 asks for this to be mounted now, ahead of first use. It holds
+      # re-downloadable data (reverse-geocoding first), so the point of
+      # keeping it off the container layer is not losing it on every recreate
+      # and re-pulling it over whatever uplink the van has.
+      - {{ (immich.appdata_dir ~ '/cache:/cache') | to_json }}
       - {{ (immich.stack_dir ~ '/config.json:/config/immich.json:ro') | to_json }}
       - {{ (frey.pki_public_dir ~ '/frey-root-ca.crt:/config/frey-root-ca.crt:ro') | to_json }}
       - /etc/localtime:/etc/localtime:ro

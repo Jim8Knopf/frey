@@ -18,6 +18,7 @@
     - {path: "{{ immich.appdata_dir }}", mode: "0700"}
     - {path: "{{ immich.data_dir }}", mode: "0755"}
     - {path: "{{ immich.appdata_dir }}/model-cache", mode: "0755"}
+    - {path: "{{ immich.appdata_dir }}/cache", mode: "0755"}
 
 # The pinned PostgreSQL image runs as uid/gid 999 after initialization.
 - name: Create the PostgreSQL data directory
@@ -38,18 +39,33 @@
     group: "999"
     mode: "0700"
 
-- name: Check for an existing database and its credential
+# Searched for, not looked up at a fixed path. This probe is the only thing
+# standing between a missing db-password and a freshly generated one that
+# cannot open the database that is already there, and it is read as "no
+# database here" when it finds nothing - so a path that quietly stops
+# matching disarms it silently.
+#
+# That happened: PGDATA used to be postgres/PG_VERSION, and Immich's pg19
+# image moved it to postgres/19/PG_VERSION, leaving the guard inert against a
+# live database. Find the marker wherever the image puts it.
+- name: Look for an existing database
+  ansible.builtin.find:
+    paths: "{{ immich.appdata_dir }}/postgres"
+    patterns: PG_VERSION
+    recurse: true
+    depth: 2
+    file_type: file
+  register: immich_database_found
+
+- name: Check for the database credential
   ansible.builtin.stat:
-    path: "{{ item }}"
-  loop:
-    - "{{ immich.appdata_dir }}/postgres/PG_VERSION"
-    - "{{ immich.appdata_dir }}/db-password"
-  register: immich_database_state
+    path: "{{ immich.appdata_dir }}/db-password"
+  register: immich_database_credential
 
 - name: Refuse to replace a missing database credential
   ansible.builtin.assert:
     that:
-      - not immich_database_state.results[0].stat.exists or immich_database_state.results[1].stat.exists
+      - immich_database_found.matched | int == 0 or immich_database_credential.stat.exists
     fail_msg: Restore the existing Immich database password before deploying; a new password cannot open an existing database.
 
 - name: Create a persistent database password

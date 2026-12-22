@@ -6,7 +6,11 @@ immich:
   host: immich
   server_image: "ghcr.io/immich-app/immich-server:{{ immich_version }}"
   ml_image: "ghcr.io/immich-app/immich-machine-learning:{{ immich_version }}"
-  database_image: "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23"
+  # The -upgrade variant runs an in-place pg_upgrade on first start, which is
+  # how this moved off the end-of-life PostgreSQL 14 (Immich v4 deprecates
+  # <18 in v5). Upstream says staying on -upgrade afterwards is fine, and
+  # staying put avoids a second cluster restart to drop it.
+  database_image: "ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade@sha256:2f889bba4bae8f4dea738d6211339cd062a9ff59793d8eeafc820e2874c4d5ed"
   redis_image: "docker.io/valkey/valkey:9@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd"
 
   # ===========================================================================
@@ -29,9 +33,10 @@ immich:
     # overlap. Keep it equal to cpus.
     request_threads: 3
 
-    # NOT the image default, which is "main". "v2" selects the
-    # per-architecture ONNX models - the aarch64 build of buffalo_l is what
-    # makes it tolerable here at all.
+    # "v2" selects the per-architecture ONNX models - the aarch64 build of
+    # buffalo_l is what makes it tolerable here at all. This was not the image
+    # default before v4.0.0; it is now. Stated explicitly either way, because
+    # the cost of it changing underneath is the next paragraph.
     #
     # It is also load-bearing in a way that is easy to miss: any value other
     # than "main" moves the cache to <task>/<model>/<revision>/, so changing
@@ -39,14 +44,34 @@ immich:
     # ~2.3 GB pull from Hugging Face. Do not change it without an uplink.
     model_revision: v2
 
+    # The CLIP and OCR models, named here AND written into config.json so the
+    # server cannot ask for one the warm-up never checked.
+    #
+    # Naming them is not tidiness. A model the config file omits follows
+    # whatever the running image defaults to, and v4.0.0 moved the CLIP
+    # default from ViT-B-32__openai to the SigLIP2 model below. Inheriting a
+    # change like that silently is the problem: a new CLIP model invalidates
+    # every smart-search embedding in the library, and nothing reports it -
+    # the containers stay healthy and smartSearch stays true while search
+    # quietly stops finding things.
+    #
+    # So the move to SigLIP2 was made deliberately, on 2026-12-22, and cost a
+    # full re-index of the library. ViT-B-16 reads 196 patches per image
+    # where ViT-B-32 read 49, so it is roughly 4x the CPU per asset on a host
+    # whose ML container is capped at three cores. Changing either name again
+    # means another re-index: do it parked, with an uplink, and expect it to
+    # run overnight.
+    clip_model: ViT-B-16-SigLIP2__webli
+    ocr_model: PP-OCRv5_mobile
+
     # Every model the enabled features need, and the parts of each that have
     # to be on disk. This is the list the collector checks and the warm-up
     # exercises; a missing file here is not a degraded feature, it is the ML
     # service answering every single job with HTTP 500.
     models:
       - {task: facial-recognition, name: buffalo_l, parts: [detection, recognition]}
-      - {task: clip, name: ViT-B-32__openai, parts: [visual, textual]}
-      - {task: ocr, name: PP-OCRv5_mobile, parts: [detection, recognition]}
+      - {task: clip, name: "{{ immich.ml.clip_model }}", parts: [visual, textual]}
+      - {task: ocr, name: "{{ immich.ml.ocr_model }}", parts: [detection, recognition]}
 
     # How long the warm-up waits for a cold model to load. A warm load is a
     # couple of seconds; a cold one on a fresh install has to download first,
@@ -61,12 +86,13 @@ immich:
   # ===========================================================================
   # FACE RECOGNITION
   #
-  # IMMICH_CONFIG_FILE makes the whole admin UI read-only - no system-config
-  # row is written at all - so every setting absent from config.json is frozen
-  # at the upstream default and cannot be changed from the browser. Restating
-  # the defaults here is what makes them tunable.
+  # IMMICH_CONFIG_FILE freezes exactly the settings the file names. Before
+  # v4.0.0 it froze the whole admin UI; now a setting the file omits is
+  # editable in the browser again and is stored in the database. Either way a
+  # setting absent from config.json is not under this role's control, so
+  # restating these is what keeps them ours.
   #
-  # These are the upstream v3.4.1 values. Thresholds are NOT the thing to
+  # These are the upstream v4.0.1 values. Thresholds are NOT the thing to
   # reach for first: until a full detection pass has finished, a thin People
   # page is coverage, not tuning. See README.md.
   # ===========================================================================
