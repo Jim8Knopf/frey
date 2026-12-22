@@ -21,11 +21,18 @@ IOSchedulingClass=idle
 CPUWeight=20
 MemoryMax=512M
 
+# See frey-backup.service: a ReadWritePaths entry must exist before the unit
+# starts, and this one is on tmpfs. Declared the same way, and preserved
+# because both units share the lock file in it.
+RuntimeDirectory={{ backup.state_dir | basename }}
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
 NoNewPrivileges=true
 ProtectHome=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths={{ backup.base_dir }} {{ backup.textfile_dir }} {{ backup.state_dir }} /etc/frey
+ReadWritePaths={{ backup.base_dir }} {{ backup.textfile_dir }} /etc/frey
 
 [Install]
 WantedBy=multi-user.target

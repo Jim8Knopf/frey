@@ -35,12 +35,27 @@ IOWeight=20
 # than taking the van's services down with it.
 MemoryMax=1500M
 
+# {{ backup.state_dir }}, created BEFORE ExecStart and kept until reboot.
+#
+# It cannot be a ReadWritePaths entry: those must already exist when the unit
+# starts, and this one lives on tmpfs and is created by the script itself - so
+# systemd refused to spawn the script that would have created the directory,
+# with `Failed at step NAMESPACE ... status=226/NAMESPACE` and nothing naming
+# the path as the cause. /run is wiped at boot, so it failed every time.
+#
+# Preserve=yes because frey-backup and frey-backup-offsite share the lock file
+# in here. Without it, whichever unit finishes first takes the directory away
+# from the one still running.
+RuntimeDirectory={{ backup.state_dir | basename }}
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
 # Modest hardening. It reads most of /opt/frey and writes four places.
 NoNewPrivileges=true
 ProtectHome=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths={{ backup.base_dir }} {{ backup.textfile_dir }} {{ backup.state_dir }}
+ReadWritePaths={{ backup.base_dir }} {{ backup.textfile_dir }}
 
 [Install]
 WantedBy=multi-user.target
