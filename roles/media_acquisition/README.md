@@ -1089,7 +1089,12 @@ So the search path works, the audiobook category works, and the niche
 progression-fantasy titles this library is made of simply are not on the
 general public trackers. Adding another one of those buys nothing.
 
-Hence `MyAnonamouse` in `media_indexers`. Three reasons, in order:
+The answer that does work is `MyAnonamouse`, and it is **parked, commented out
+in `media_indexers`** — a private tracker is a standing commitment (an account
+with a ratio to keep and a session cookie to keep alive), which was not wanted
+yet. It is written down rather than deleted because the measurements above were
+expensive and are where any future attempt starts. Three reasons it is the
+right answer when it is wanted, in order:
 
 - it is the dedicated audiobook tracker, and carries this genre properly
 - it is **reachable through the tunnel** (302 in 0.99 s), unlike the blackholed host
@@ -1099,8 +1104,13 @@ Hence `MyAnonamouse` in `media_indexers`. Three reasons, in order:
   before it can answer. An unchallenged one is the only kind that currently
   works end to end.
 
-It is private, so the entry carries `secret_field` and **stays out of Prowlarr
-until the credential exists**:
+To pick it up: uncomment the entry in `media.yml` and put a session cookie from
+MAM's *Preferences → Security → Create a session cookie* into
+`vault_media_api_keys.myanonamouse_id`
+(`ansible-vault edit inventory/group_vars/all/secrets.yml`), then re-run.
+Uncommenting it **without** the cookie is safe and still adds nothing — the
+entry carries `secret_field` and stays out of Prowlarr until the credential
+exists:
 
 ```yaml
 - name: MyAnonamouse
@@ -1109,10 +1119,10 @@ until the credential exists**:
   secret_field: {name: mam_id, secret: myanonamouse_id}
 ```
 
-Put a session cookie from MAM's *Preferences → Security → Create a session
-cookie* into `vault_media_api_keys.myanonamouse_id`
-(`ansible-vault edit inventory/group_vars/all/secrets.yml`) and re-run. Until
-then the deploy prints which indexers are waiting and adds none of them.
+The deploy prints which credentialled indexers are waiting and adds none of
+them. **No indexer currently uses `secret_field`** — the gate is kept because it
+is what makes the parked entry a one-line change rather than a rewrite, and
+because it is the right shape for any private tracker added later.
 
 **Holding it back is the whole point, not a convenience.** A private tracker
 added without its cookie authenticates as nobody and fails every search — and

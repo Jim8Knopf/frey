@@ -97,7 +97,19 @@ media_indexers:
   - name: Internet Archive
     definition: internetarchive
     audiobooks: true
-  # MyAnonamouse. Added because the public audiobook supply collapsed: measured
+  # --- PARKED: MyAnonamouse ---------------------------------------------------
+  # Commented out on purpose, 2026-12-22, and kept here rather than deleted
+  # because the measurements below were expensive to take and are what any
+  # future attempt starts from. Uncomment it and add the cookie to turn it on;
+  # commenting out is how this file drops an indexer, per configure/indexers.yml.
+  #
+  # It is parked because it is a PRIVATE tracker and that is a standing
+  # commitment - an account with a ratio to maintain and a session cookie to
+  # keep alive - not because it would not work. Nothing here is blocked on it:
+  # the entry is inert while vault_media_api_keys.myanonamouse_id is empty, so
+  # uncommenting it without the cookie still adds nothing.
+  #
+  # Added because the public audiobook supply collapsed: measured
   # 2026-12-22, AudioBookBay and EBookBay are the SAME server (both resolve to
   # 176.97.124.219) and the VPN exit blackholes it - no TCP on 80 or 443 from
   # inside the tunnel while the Pi answered HTTP 200 one hop outside, on two
@@ -128,12 +140,13 @@ media_indexers:
   # Adding it with no cookie would authenticate as nobody, fail every search,
   # and re-stamp disabledTill at failure+24h on each one - permanently banned
   # before anyone noticed it was never configured.
-  - name: MyAnonamouse
-    definition: MyAnonamouse
-    audiobooks: true
-    secret_field:
-      name: mam_id
-      secret: myanonamouse_id
+  # - name: MyAnonamouse
+  #   definition: MyAnonamouse
+  #   audiobooks: true
+  #   secret_field:
+  #     name: mam_id
+  #     secret: myanonamouse_id
+  # --- end PARKED --------------------------------------------------------
 
 # ==============================================================================
 # QBITTORRENT CONCURRENCY AND CONNECTION BUDGET
