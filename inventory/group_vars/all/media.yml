@@ -97,6 +97,43 @@ media_indexers:
   - name: Internet Archive
     definition: internetarchive
     audiobooks: true
+  # MyAnonamouse. Added because the public audiobook supply collapsed: measured
+  # 2026-12-22, AudioBookBay and EBookBay are the SAME server (both resolve to
+  # 176.97.124.219) and the VPN exit blackholes it - no TCP on 80 or 443 from
+  # inside the tunnel while the Pi answered HTTP 200 one hop outside, on two
+  # different Riseup endpoints. That one host was 72 of ReadMeABook's 76
+  # lifetime grabs, and a Prowlarr search for "Wandering Inn" in category 3030
+  # across every other enabled indexer returned exactly nothing, while a
+  # generic "audiobook" query returned 161 results. The catalogue is there; this
+  # library's titles are not.
+  #
+  # MAM is reachable through the tunnel (302 in 0.99s) and, unlike 1337x and
+  # AudioBookBay, is NOT behind Cloudflare - so it needs no Byparr solve, which
+  # matters more than it sounds: a solve now takes 45-130s and ReadMeABook
+  # 1.2.13 gives Prowlarr only 60s, so every challenged indexer times out
+  # before it can answer.
+  #
+  # It is private and needs a free account, so this entry carries
+  # `secret_field` and stays OUT of Prowlarr until
+  # `vault_media_api_keys.myanonamouse_id` holds a session cookie. Get it from
+  # MAM's Preferences > Security > "Create a session cookie", locked to the
+  # van's address or set to not expire, then:
+  #   ansible-vault edit inventory/group_vars/all/secrets.yml
+  #
+  # Deliberately NOT in media_acquisition.configure.secret_keys, for the same
+  # reason soulseek_account is not: a missing entry there is filled with a
+  # random 32-hex value, which is right for an API key this stack invents and
+  # actively harmful for a credential only MAM can issue - it would look
+  # present, be pushed as a cookie, and fail every search.
+  # Adding it with no cookie would authenticate as nobody, fail every search,
+  # and re-stamp disabledTill at failure+24h on each one - permanently banned
+  # before anyone noticed it was never configured.
+  - name: MyAnonamouse
+    definition: MyAnonamouse
+    audiobooks: true
+    secret_field:
+      name: mam_id
+      secret: myanonamouse_id
 
 # ==============================================================================
 # QBITTORRENT CONCURRENCY AND CONNECTION BUDGET

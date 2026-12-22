@@ -159,22 +159,71 @@
   failed_when: false
   no_log: true
 
+- name: "indexers: note which indexer credentials are actually present"
+  # Its own task, not another key on the set_fact below, because that one
+  # reads this value and key order within a single set_fact is not a contract.
+  ansible.builtin.set_fact:
+    media_secrets_present: >-
+      {{
+        media_secrets | default({}) | dict2items
+        | rejectattr('value', 'none')
+        | selectattr('value', 'string')
+        | rejectattr('value', 'equalto', '')
+        | map(attribute='key') | list
+      }}
+  no_log: true
+
+- name: "indexers: note which credentialled indexers cannot be configured yet"
+  ansible.builtin.set_fact:
+    media_indexers_unconfigured: >-
+      {{
+        media_indexers | default([])
+        | selectattr('secret_field', 'defined')
+        | rejectattr('secret_field.secret', 'in', media_secrets_present)
+        | map(attribute='name') | list
+      }}
+
+- name: "indexers: say which indexers are waiting on a credential"
+  # Deliberately NOT media_wiring_failures, which fails the play: an indexer
+  # whose account does not exist yet is an expected state, not a fault. But it
+  # must not be SILENT either, or the entry sits in media.yml looking deployed
+  # while nothing ever searches it.
+  ansible.builtin.debug:
+    msg: >-
+      Not added, no credential yet: {{ media_indexers_unconfigured | join(', ') }}.
+      Add the secret under vault_media_api_keys in
+      inventory/group_vars/all/secrets.yml and re-run; see the notes beside the
+      entry in inventory/group_vars/all/media.yml.
+  when: media_indexers_unconfigured | length > 0
+
 - name: "indexers: work out which indexers this host should have"
   ansible.builtin.set_fact:
     # Entries marked `audiobooks: true` are gated by
     # media_audiobook_public_indexer; everything else is unconditional. To
     # drop an indexer from the list, comment it out in media.yml - nothing
     # here removes one from Prowlarr.
+    #
+    # An entry carrying `secret_field` needs a credential, and is dropped
+    # while that credential is empty rather than being added half-configured.
+    # A private tracker added with no session cookie authenticates as nobody:
+    # Prowlarr still accepts it, every search then fails, and each failure
+    # re-stamps disabledTill at failure+24h, so the indexer is permanently
+    # banned before anyone notices it was never going to work. Dropping it is
+    # what makes the entry safe to ship ahead of the account it needs.
     media_indexers_target: >-
       {{
-        (media_indexers | default([]) | rejectattr('audiobooks', 'defined') | list)
-        + (
-            (media_indexers | default([])
-             | selectattr('audiobooks', 'defined')
-             | selectattr('audiobooks', 'truthy') | list)
-            if (media_audiobook_public_indexer | default(false) | bool)
-            else []
-          )
+        (
+          (media_indexers | default([]) | rejectattr('audiobooks', 'defined') | list)
+          + (
+              (media_indexers | default([])
+               | selectattr('audiobooks', 'defined')
+               | selectattr('audiobooks', 'truthy') | list)
+              if (media_audiobook_public_indexer | default(false) | bool)
+              else []
+            )
+        )
+        | rejectattr('name', 'in', media_indexers_unconfigured)
+        | list
       }}
     media_indexer_cf_tag_id: >-
       {{
@@ -229,10 +278,7 @@
           'enable': true,
           'appProfileId': profile_id | int,
           'tags': ([media_indexer_cf_tag_id | int] if (item.cloudflare | default(false) | bool and (media_indexer_cf_tag_id | int) > 0) else []),
-          'fields': (
-            (definition.fields | default([]) | rejectattr('name', 'equalto', 'baseUrl') | list)
-            + [{'name': 'baseUrl', 'value': item.base_url}]
-          ) if (item.base_url is defined) else (definition.fields | default([]))
+          'fields': indexer_fields
         })
       }}
     status_code: [200, 201]
@@ -243,6 +289,23 @@
         (prowlarr_indexer_schema.json | default([]))
         | selectattr('definitionName', 'equalto', item.definition)
         | first | default({})
+      }}
+    # Start from the definition's own fields, then replace by NAME rather than
+    # appending: Prowlarr rejects a body carrying a field twice, and a private
+    # tracker's definition already ships an empty credential field of its own.
+    # Only the overridden names are dropped. Rejecting baseUrl unconditionally
+    # would strip the default every indexer without an explicit base_url
+    # relies on, which is most of them.
+    indexer_fields: >-
+      {{
+        (definition.fields | default([])
+         | rejectattr('name', 'in', (['baseUrl'] if item.base_url is defined else [])
+                                    + ([item.secret_field.name] if item.secret_field is defined else []))
+         | list)
+        + ([{'name': 'baseUrl', 'value': item.base_url}] if item.base_url is defined else [])
+        + ([{'name': item.secret_field.name,
+             'value': media_secrets[item.secret_field.secret]}]
+           if item.secret_field is defined else [])
       }}
     profile_id: >-
       {{

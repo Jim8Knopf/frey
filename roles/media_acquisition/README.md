@@ -1068,6 +1068,70 @@ row blackhole the same host, the destination is blocking the provider's whole
 range rather than one gateway misbehaving, and no amount of rotating fixes
 that — that is the point to reach for a different indexer.
 
+**That point was reached on 2026-12-22.** A second endpoint, `89.187.173.169`,
+blackholed `176.97.124.219` exactly as `.174` had — tested by raw IP so DNS was
+excluded — while the Pi still fetched `https://audiobookbay.lu/` in 0.82 s one
+hop outside the tunnel. Rotating further is not the answer here.
+
+### The public audiobook supply, and why MyAnonamouse
+
+Two measurements settled what to do about it.
+
+**EBookBay is not an alternative to AudioBookBay — it is the same machine.**
+`ebb.la` and `audiobookbay.lu` both resolve to `176.97.124.219`. The obvious
+replacement is behind the same blackhole.
+
+**The remaining public indexers carry the catalogue but not this library.** A
+Prowlarr search for `Wandering Inn` in category 3030, across every enabled
+indexer, returned **nothing** — while a generic `audiobook` query in the same
+category returned **161** results (100 from The Pirate Bay, 61 from Knaben).
+So the search path works, the audiobook category works, and the niche
+progression-fantasy titles this library is made of simply are not on the
+general public trackers. Adding another one of those buys nothing.
+
+Hence `MyAnonamouse` in `media_indexers`. Three reasons, in order:
+
+- it is the dedicated audiobook tracker, and carries this genre properly
+- it is **reachable through the tunnel** (302 in 0.99 s), unlike the blackholed host
+- it is **not behind Cloudflare**, so it needs no Byparr solve — and that
+  matters more than it sounds. A solve now takes 45–130 s while ReadMeABook
+  1.2.13 allows Prowlarr only 60 s, so every challenged indexer times out
+  before it can answer. An unchallenged one is the only kind that currently
+  works end to end.
+
+It is private, so the entry carries `secret_field` and **stays out of Prowlarr
+until the credential exists**:
+
+```yaml
+- name: MyAnonamouse
+  definition: MyAnonamouse
+  audiobooks: true
+  secret_field: {name: mam_id, secret: myanonamouse_id}
+```
+
+Put a session cookie from MAM's *Preferences → Security → Create a session
+cookie* into `vault_media_api_keys.myanonamouse_id`
+(`ansible-vault edit inventory/group_vars/all/secrets.yml`) and re-run. Until
+then the deploy prints which indexers are waiting and adds none of them.
+
+**Holding it back is the whole point, not a convenience.** A private tracker
+added without its cookie authenticates as nobody and fails every search — and
+Prowlarr re-stamps `disabledTill` at failure + 24 h on each failure, so it is
+permanently banned before anyone notices it was never configured. That is the
+same ban-that-never-expires mechanism that killed AudioBookBay, reached from
+the opposite direction. `myanonamouse_id` is also deliberately **not** in
+`media_acquisition.configure.secret_keys`: a missing entry there is filled with
+a random 32-hex value, which is right for an API key this stack invents and
+actively harmful for a credential only MAM can issue — it would look present,
+be sent as a cookie, and fail exactly that way.
+
+`roles/media_acquisition/tests/test_indexer_credentials.py` pins both halves,
+reading the expressions out of the task file so a test cannot keep passing
+after the task changes: the gate (missing, empty-string and present cookies)
+and the field list Prowlarr is POSTed — including that a definition's own
+`baseUrl` survives when nothing overrides it, which an earlier draft of the
+merge stripped from every indexer at once.
+
 ### Making sure what was requested actually arrives
 
 **No *arr ever searches its own back catalogue.** The only recurring
