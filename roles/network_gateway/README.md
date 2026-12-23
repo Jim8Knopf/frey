@@ -73,6 +73,47 @@ ansible-vault edit inventory/group_vars/all/secrets.yml   # add to vault_uplink_
 Then delete the local profile, or there are two profiles for one network and
 the prune step owns only one.
 
+## When the stick is on the bus but blind
+
+The uplink adapter has a failure mode where it keeps answering everything you
+can ask it and sees nothing: present on the USB bus, netdev up, NetworkManager
+at state 30, scans still *completing* on schedule — and every scan returning
+zero networks. On 2026-12-24 that lasted **11h32m**, with autojoin logging
+`no scan results on wlan1` 704 times, until the stick was physically
+unplugged and replugged.
+
+The watchdog's `scan_stall_seconds` cannot catch it, and the reason is worth
+keeping: that check watches NetworkManager's `LastScan` clock precisely
+because an empty scan list is normal when parked somewhere remote. Here the
+clock kept advancing, so the radio looked healthy by every hardware test
+there is.
+
+What separates "wedged" from "wilderness" is that **this host broadcasts its
+own AP on the other radio, a few centimetres away**. A working uplink radio
+always sees that SSID — measured as the strongest of 18 networks, signal 64 —
+no matter where the van is. So `hub_invisible_seconds` treats losing sight of
+FreyHub itself as the fault, which needs no guess about how many networks a
+real location ought to have and cannot false-alarm off-grid. It is skipped
+when the AP is not running, because then there is no beacon to miss.
+
+Two implementation details that bite:
+
+- The scan list is read with `nmcli -g SSID device wifi list ifname <if>
+  --rescan no`, and **`--rescan` must come after `list`**. In any earlier
+  position nmcli rejects it as unknown and prints an error *on stdout* — which
+  a line count reads as "one network is visible", i.e. the check would call a
+  wedged radio healthy, which is the exact fault it exists to catch.
+- A missing beacon buys one scan of its own before being believed. With
+  autojoin disabled nothing else refreshes the cache, and resetting a good
+  adapter because its scan list was merely stale is a worse bug than the one
+  being fixed.
+
+Recovery is the existing ladder — interface bounce, `usbreset`, driver
+rebind, module reload — cheapest first, escalating on each repeat, bounded by
+`cooldown_seconds` and `max_actions_per_hour`. Note that before this fix that
+ladder had **never once run** on this host, so judge it by
+`journalctl -t frey-uplink-usb-watchdog`, not by its presence.
+
 ## Why the uplink stops autoconnecting
 
 Every long uplink outage so far has been the selector choosing badly and then

@@ -247,6 +247,18 @@ network_gateway:
         # Give up and wait for the next window rather than reset in a
         # loop if the adapter is simply dead or unplugged.
         max_actions_per_hour: 6
+        # How long the uplink radio may fail to see FREYHUB'S OWN BEACON
+        # before it counts as wedged. This host broadcasts that SSID from
+        # the other radio a few centimetres away, so a working uplink radio
+        # always sees it - measured strongest of 18 networks, signal 64 -
+        # no matter where the van is parked. That is what makes it a
+        # wilderness-proof test, and scan_stall_seconds is not: see the
+        # script header for the 11h32m outage that proved it.
+        hub_invisible_seconds: 300
+        # Only paid on the suspect path: if our own SSID is missing the
+        # watchdog buys one scan of its own before believing it, because
+        # with autojoin disabled nothing else refreshes the scan cache.
+        hub_rescan_settle_seconds: 5
         state_dir: /var/lib/frey/uplink-usb-watchdog
         # Matched by vendor:product, because the bus path changes when
         # the adapter re-enumerates. Empty means auto-detect from the

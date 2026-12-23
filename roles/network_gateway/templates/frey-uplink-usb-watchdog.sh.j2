@@ -36,6 +36,23 @@
 # so it sat for 3h16m on 2026-11-02 until the adapter happened to recover.
 # The discriminator is LastScan, not the scan results: parked in the
 # wilderness, scans still COMPLETE and return nothing.
+#
+# That last sentence is TRUE AND INSUFFICIENT, which cost 11h32m on
+# 2026-12-24. The adapter wedged in a way that kept completing scans - the
+# scan clock advanced the whole night, so scan-stalled never fired - while
+# every one of them returned ZERO networks. autojoin logged "no scan results
+# on wlan1" 704 times, NetworkManager sat at state 30 because it had no SSID
+# to autoconnect to, and the watchdog called it healthy every minute until
+# somebody physically replugged the stick. Empty results and wilderness are
+# indistinguishable by the scan clock, and that is the whole blind spot.
+#
+# Also broken, therefore: the radio cannot see FREYHUB. This host broadcasts
+# its own AP from the other radio a few centimetres away, so a working uplink
+# radio always sees that SSID - measured strongest of 18 networks at signal
+# 64 - however remote the parking spot. "Our own beacon is missing" is thus a
+# wilderness-proof test where "the list is empty" is not, and it needs no
+# guess about how many networks a real location should have. It is skipped
+# when the AP is not running, because then there is no beacon to miss.
 set -uo pipefail
 
 UPLINK="{{ network_gateway.upstream.interface }}"
@@ -47,6 +64,11 @@ NEED_FAILS="{{ network_gateway.upstream.usb_resilience.watchdog.failures_before_
 COOLDOWN="{{ network_gateway.upstream.usb_resilience.watchdog.cooldown_seconds }}"
 MAX_PER_HOUR="{{ network_gateway.upstream.usb_resilience.watchdog.max_actions_per_hour }}"
 SCAN_STALL="{{ network_gateway.upstream.usb_resilience.watchdog.scan_stall_seconds }}"
+HUB_SSID="{{ network_gateway.downstream.ap.ssid }}"
+HUB_GRACE="{{ network_gateway.upstream.usb_resilience.watchdog.hub_invisible_seconds }}"
+HUB_SETTLE="{{ network_gateway.upstream.usb_resilience.watchdog.hub_rescan_settle_seconds }}"
+# No beacon to look for unless the other radio is actually hosting the AP.
+HUB_WATCH={{ 1 if (network_gateway.downstream.enabled | bool and network_gateway.downstream.mode == 'ap') else 0 }}
 
 # Kernel paths as constants rather than inline literals, so the test harness
 # can point them at a fixture tree instead of the real bus. Assigned only if
@@ -64,6 +86,7 @@ FAILS_FILE="${STATE_DIR}/consecutive_failures"
 LEVEL_FILE="${STATE_DIR}/escalation_level"
 LAST_FILE="${STATE_DIR}/last_action_at"
 ACTIONS_LOG="${STATE_DIR}/action_times"
+HUB_FILE="${STATE_DIR}/hub_invisible_since"
 
 read_num() { [ -f "$1" ] && cat "$1" 2>/dev/null || echo 0; }
 now() { date +%s; }
@@ -135,6 +158,50 @@ scan_age_seconds() {
   fi
 }
 
+# Our own AP as the uplink radio sees it. `--rescan no` reads NetworkManager's
+# cache rather than forcing a scan, because the autojoin timer already rescans
+# every interval and two scanners competing for one radio gets you neither.
+#
+# The flag MUST come after `list`. In any earlier position nmcli rejects it as
+# unknown and prints an ERROR LINE on stdout, which a naive line count reads
+# as "one network is visible" - i.e. the check would report a wedged radio
+# healthy, which is the exact failure it exists to catch.
+hub_visible() {
+  nmcli -g SSID device wifi list ifname "${UPLINK}" --rescan no 2>/dev/null |
+    grep -Fxq "${HUB_SSID}"
+}
+
+# Missing, and still missing after we have paid for a scan ourselves. That
+# second look matters: with autojoin disabled nothing else refreshes the
+# cache, and resetting a good adapter because its scan list was merely stale
+# would be a worse bug than the one being fixed.
+hub_is_missing() {
+  hub_visible && return 1
+  nmcli device wifi rescan ifname "${UPLINK}" >/dev/null 2>&1 || true
+  sleep "${HUB_SETTLE}"
+  hub_visible && return 1
+  return 0
+}
+
+# Seconds our own beacon has been continuously missing, 0 while it is visible.
+# Mirrors scan_age_seconds, but stamped into a state file because there is no
+# equivalent of LastScan to read for this one.
+hub_invisible_for() {
+  local now_s since
+  now_s="$(now)"
+  if ! hub_is_missing; then
+    rm -f "${HUB_FILE}"
+    printf '0'
+    return
+  fi
+  since="$(read_num "${HUB_FILE}")"
+  if [ "${since}" -eq 0 ] || [ "${since}" -gt "${now_s}" ]; then
+    since="${now_s}"
+    printf '%s\n' "${since}" > "${HUB_FILE}" 2>/dev/null || true
+  fi
+  printf '%s' $(( now_s - since ))
+}
+
 # ---------------------------------------------------------------------
 # Health check.
 # ---------------------------------------------------------------------
@@ -169,6 +236,17 @@ diagnose() {
       echo "scan-stalled"
       return
     fi
+  fi
+  # Scans that COMPLETE and return nothing are what the clock above cannot
+  # see, and our own beacon is the one network guaranteed to be in range.
+  if [ "${st}" -eq 30 ] && [ "${HUB_WATCH}" = 1 ] && [ "${HUB_GRACE}" -gt 0 ] &&
+     [ -n "${HUB_SSID}" ]; then
+    if [ "$(hub_invisible_for)" -ge "${HUB_GRACE}" ]; then
+      echo "hub-invisible"
+      return
+    fi
+  else
+    rm -f "${HUB_FILE}"
   fi
   echo "healthy"
 }
